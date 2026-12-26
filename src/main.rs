@@ -5,6 +5,7 @@ mod detect;
 mod install;
 mod local;
 mod planner;
+mod prompt;
 mod version;
 
 use anyhow::{Context, Result, bail};
@@ -671,31 +672,56 @@ fn confirm(yes: bool) -> Result<bool> {
     ))
 }
 
-fn prompt(label: &str, default: &str) -> Result<String> {
-    print!("{label} [{default}]: ");
-    io::stdout().flush()?;
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    let answer = answer.trim();
-    Ok(if answer.is_empty() {
-        default.to_owned()
-    } else {
-        answer.to_owned()
-    })
-}
-
 fn initialize(config: &config::Config) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("init requires an interactive terminal");
     }
     let path = config::Config::path()?;
-    let exists = std::fs::symlink_metadata(&path).is_ok();
+    let mut input = prompt::InitPrompt::new()?;
+    let result = initialize_at(config, &path, &mut input, || {
+        detect::likely_dirs()
+            .into_iter()
+            .filter_map(|dir| detect::detect(&dir).ok().map(|detected| (dir, detected)))
+            .collect()
+    });
+    match result {
+        Err(error) if error.is::<prompt::Cancelled>() => {
+            println!("\nCancelled. Configuration unchanged.");
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+trait InitInput {
+    fn read(&mut self, label: &str, default: &str, directory: bool) -> Result<String>;
+}
+
+impl InitInput for prompt::InitPrompt {
+    fn read(&mut self, label: &str, default: &str, directory: bool) -> Result<String> {
+        prompt::InitPrompt::read(self, label, default, directory)
+    }
+}
+
+fn initialize_at(
+    config: &config::Config,
+    path: &Path,
+    input: &mut impl InitInput,
+    discover: impl FnOnce() -> Vec<(PathBuf, detect::Detected)>,
+) -> Result<()> {
+    let exists = std::fs::symlink_metadata(path).is_ok();
     if exists {
         println!(
             "Configuration already exists at {}. Reconfigure it?",
             path.display()
         );
-        if !confirm(false)? {
+        if !matches!(
+            input
+                .read("Reconfigure? (y/N)", "", false)?
+                .to_ascii_lowercase()
+                .as_str(),
+            "y" | "yes"
+        ) {
             println!("Cancelled. Configuration unchanged.");
             return Ok(());
         }
@@ -709,21 +735,23 @@ fn initialize(config: &config::Config) -> Result<()> {
         .as_deref()
         .unwrap_or(&suggestion)
         .to_string_lossy();
-    let dir = prompt("Mods directory", &default_dir)?;
-    if !Path::new(&dir).is_dir() {
-        bail!("mods directory does not exist or is not a directory: {dir}");
+    let dir = input.read("Mods directory", &default_dir, true)?;
+    let dir = prompt::expand_home(&dir)?;
+    if !dir.is_dir() {
+        bail!(
+            "mods directory does not exist or is not a directory: {}",
+            dir.display()
+        );
     }
     let mut found = Vec::new();
-    for dir in detect::likely_dirs() {
-        if let Ok(detected) = detect::detect(&dir) {
-            println!(
-                "Detected {} in {} (source: {})",
-                detected.version,
-                dir.display(),
-                detected.marker.display()
-            );
-            found.push(dir);
-        }
+    for (dir, detected) in discover() {
+        println!(
+            "Detected {} in {} (source: {})",
+            detected.version,
+            dir.display(),
+            detected.marker.display()
+        );
+        found.push(dir);
     }
     let default_mode = match config.game_version.as_deref() {
         Some("auto") => "auto",
@@ -731,7 +759,7 @@ fn initialize(config: &config::Config) -> Result<()> {
         None if !found.is_empty() => "auto",
         None => "manual",
     };
-    let mode = prompt("Game version mode (auto/manual)", default_mode)?;
+    let mode = input.read("Game version mode (auto/manual)", default_mode, false)?;
     let mut game_dir = config.game_dir.clone();
     let target = match mode.as_str() {
         "auto" => {
@@ -743,14 +771,15 @@ fn initialize(config: &config::Config) -> Result<()> {
                 }
             });
             let default = suggested.map_or_else(String::new, |p| p.display().to_string());
-            let path = prompt(
+            let path = input.read(
                 "Game installation directory (not the Mods directory)",
                 &default,
+                true,
             )?;
             if path.is_empty() {
                 bail!("a game installation directory is required for auto mode");
             }
-            let path = PathBuf::from(path);
+            let path = prompt::expand_home(&path)?;
             let detected = detect::detect(&path)?;
             println!(
                 "Detected game version {} (source: {})",
@@ -766,7 +795,7 @@ fn initialize(config: &config::Config) -> Result<()> {
                 .as_deref()
                 .filter(|s| *s != "auto")
                 .unwrap_or("");
-            let target = prompt("Target game version", default)?;
+            let target = input.read("Target game version", default, false)?;
             if version::is_prerelease(&target).is_none() {
                 bail!("invalid game version: {target:?}");
             }
@@ -779,9 +808,10 @@ fn initialize(config: &config::Config) -> Result<()> {
     } else {
         compat::Policy::Patch
     };
-    let policy = prompt(
+    let policy = input.read(
         "Compatibility (strict/patch/any)",
         &default_policy.to_string(),
+        false,
     )?;
     let policy = match policy.as_str() {
         "strict" => compat::Policy::Strict,
@@ -797,9 +827,10 @@ fn initialize(config: &config::Config) -> Result<()> {
     } else {
         config::Prerelease::Auto
     };
-    let prerelease = prompt(
+    let prerelease = input.read(
         "Prerelease mod policy (auto/always/never)",
         &default_prerelease.to_string(),
+        false,
     )?;
     let prerelease = match prerelease.to_ascii_lowercase().as_str() {
         "auto" => config::Prerelease::Auto,
@@ -808,8 +839,8 @@ fn initialize(config: &config::Config) -> Result<()> {
         _ => bail!("enter auto, always, or never"),
     };
     config::initialize_file(
-        &path,
-        Path::new(&dir),
+        path,
+        &dir,
         &target,
         policy,
         prerelease,
@@ -1133,6 +1164,23 @@ fn run_changes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+
+    struct FakeInit {
+        replies: VecDeque<Option<&'static str>>,
+        seen: Vec<(String, String, bool)>,
+    }
+
+    impl InitInput for FakeInit {
+        fn read(&mut self, label: &str, default: &str, directory: bool) -> Result<String> {
+            self.seen.push((label.into(), default.into(), directory));
+            match self.replies.pop_front().expect("missing fake input") {
+                Some("<default>") => Ok(default.into()),
+                Some(value) => Ok(value.into()),
+                None => Err(prompt::Cancelled.into()),
+            }
+        }
+    }
 
     #[test]
     fn dry_run_does_not_create_staging_or_download() {
@@ -1148,6 +1196,91 @@ mod tests {
         };
         run_changes(t.path(), "1.22.8", &[], &[change], true, false).unwrap();
         assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn init_reuses_editable_configured_paths_and_preserves_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let mods = temp.path().join("Mods with spaces");
+        let game = temp.path().join("Game with spaces");
+        std::fs::create_dir(&mods).unwrap();
+        std::fs::create_dir_all(game.join("assets")).unwrap();
+        std::fs::write(game.join("VintagestoryAPI.dll"), b"fixture").unwrap();
+        std::fs::write(game.join("assets/version-1.22.8.txt"), b"").unwrap();
+        let path = temp.path().join("config.toml");
+        let initial = format!(
+            "mods_dir = '{}'\ngame_dir = '{}'\ngame_version = 'auto'\npinned_mods = ['localmod']\nextra = 'keep'\n",
+            mods.display(),
+            game.display()
+        );
+        std::fs::write(&path, &initial).unwrap();
+        let config: config::Config = toml::from_str(&initial).unwrap();
+        let mut input = FakeInit {
+            replies: [
+                "y",
+                "<default>",
+                "<default>",
+                "<default>",
+                "<default>",
+                "<default>",
+            ]
+            .into_iter()
+            .map(Some)
+            .collect(),
+            seen: Vec::new(),
+        };
+        initialize_at(&config, &path, &mut input, Vec::new).unwrap();
+        assert!(
+            input
+                .seen
+                .iter()
+                .any(|(label, default, directory)| label == "Mods directory"
+                    && *directory
+                    && default == &mods.display().to_string())
+        );
+        assert!(input.seen.iter().any(|(label, default, directory)| {
+            label.starts_with("Game installation")
+                && *directory
+                && default == &game.display().to_string()
+        }));
+        let value: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["extra"].as_str(), Some("keep"));
+        assert_eq!(value["pinned_mods"][0].as_str(), Some("localmod"));
+    }
+
+    #[test]
+    fn init_cancellation_leaves_existing_configuration_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let mods = temp.path().join("Mods");
+        std::fs::create_dir(&mods).unwrap();
+        let path = temp.path().join("config.toml");
+        let initial = format!(
+            "mods_dir = '{}'\ngame_version = 'auto'\npinned_mods = ['localmod']\n",
+            mods.display()
+        );
+        std::fs::write(&path, &initial).unwrap();
+        let config: config::Config = toml::from_str(&initial).unwrap();
+        let mut input = FakeInit {
+            replies: vec![Some("y"), Some("<default>"), Some("auto"), None].into(),
+            seen: Vec::new(),
+        };
+        let error = initialize_at(&config, &path, &mut input, Vec::new).unwrap_err();
+        assert!(error.is::<prompt::Cancelled>());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+    }
+
+    #[test]
+    fn cancelling_new_init_creates_no_configuration() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        let mut input = FakeInit {
+            replies: vec![None].into(),
+            seen: Vec::new(),
+        };
+        let error =
+            initialize_at(&config::Config::default(), &path, &mut input, Vec::new).unwrap_err();
+        assert!(error.is::<prompt::Cancelled>());
+        assert!(!path.exists());
     }
 
     fn ambiguous_catalog() -> Vec<api::CatalogMod> {

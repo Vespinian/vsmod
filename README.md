@@ -50,6 +50,8 @@ For manual recovery, close the game, inspect the reported backup directory's `ma
 
 Run `vsmod init` interactively to create `$XDG_CONFIG_HOME/vsmod/config.toml` (normally `~/.config/vsmod/config.toml`). Reconfiguration requires confirmation and preserves pins and unrelated settings; TOML formatting and comments are not preserved when vsmod writes the file. `vsmod config show` displays effective settings; `vsmod config path` prints the path. You can also edit the file manually:
 
+At directory prompts, the current or suggested path is pre-filled and editable. Use Tab to complete directory names (press it again to list ambiguous matches); spaces are literal, and `~` or `~/...` expands to your home directory. Relative and absolute paths are accepted. Ctrl+C or Ctrl+D cancels initialization without writing configuration. No input history is saved. `init` still requires an interactive terminal.
+
 ```toml
 mods_dir = "/path/to/VintagestoryData/Mods"
 game_version = "auto"

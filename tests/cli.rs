@@ -69,6 +69,19 @@ fn completions_and_cli_policy_override() {
 }
 
 #[test]
+fn init_remains_unavailable_without_interactive_terminal() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_vsmod"))
+        .env("XDG_CONFIG_HOME", temp.path())
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("interactive terminal"));
+    assert!(!temp.path().join("vsmod/config.toml").exists());
+}
+
+#[test]
 fn auto_target_show_override_and_optional_commands() {
     let temp = tempfile::tempdir().unwrap();
     let config = temp.path().join("config/vsmod");
