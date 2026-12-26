@@ -10,7 +10,7 @@ use zip::ZipArchive;
 
 const MAX_METADATA: u64 = 1024 * 1024;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Metadata {
     #[serde(alias = "modID", alias = "modId", alias = "ModID", alias = "ModId")]
     pub modid: Option<String>,
@@ -32,7 +32,7 @@ pub struct Scan {
     pub warnings: Vec<String>,
 }
 
-fn parse_metadata(mut input: impl Read) -> Result<Metadata> {
+pub fn parse_metadata(mut input: impl Read) -> Result<Metadata> {
     let mut bytes = Vec::new();
     input
         .by_ref()

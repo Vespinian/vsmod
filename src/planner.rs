@@ -25,7 +25,7 @@ impl Status {
             Self::UpToDate => "Up to date",
             Self::Pinned => "Pinned",
             Self::PrereleaseSkipped => "Prerelease skipped",
-            Self::NoCompatibleRelease => "No compatible release",
+            Self::NoCompatibleRelease => "No exact compatibility match",
             Self::NotFound => "Not found on ModDB",
             Self::Ambiguous => "Ambiguous identification",
             Self::UnknownOrdering => "Unable to determine version ordering",
@@ -130,12 +130,14 @@ where
         };
         let result = details.entry(dbid).or_insert_with(|| detail(dbid));
         match result {
-            Ok(data) => plans.push(select(
-                local,
+            Ok(data) => plans.push(select_install(
+                id,
+                Some(local),
                 data,
                 target,
                 allow_pre,
                 entry.ids().len() > 1,
+                None,
             )),
             Err(e) => {
                 let mut p = empty_plan(local, Status::Error);
@@ -154,17 +156,13 @@ fn select(
     target: &str,
     allow_pre: bool,
     multiple_ids: bool,
+    requested: Option<&str>,
 ) -> Plan {
     let mut p = empty_plan(local, Status::NoCompatibleRelease);
-    let Some(installed) = p.installed.as_deref() else {
+    let installed = p.installed.as_deref();
+    if installed.is_some_and(|v| version::compare(v, v).is_none()) {
         p.status = Status::UnknownOrdering;
-        p.diagnostics.push("installed version is missing".into());
-        return p;
-    };
-    if version::compare(installed, installed).is_none() {
-        p.status = Status::UnknownOrdering;
-        p.diagnostics
-            .push(format!("unsupported installed version: {installed}"));
+        p.diagnostics.push("unsupported installed version".into());
         return p;
     }
     let Some(releases) = &detail.releases else {
@@ -177,6 +175,9 @@ fn select(
     let mut compatible = false;
     let mut uncertain = false;
     for release in releases {
+        if requested.is_some_and(|v| release.modversion.as_deref() != Some(v)) {
+            continue;
+        }
         let Some(tags) = &release.tags else {
             uncertain = true;
             continue;
@@ -210,12 +211,14 @@ fn select(
             uncertain = true;
             continue;
         };
-        let Some(order) = version::compare(v, installed) else {
-            uncertain = true;
-            continue;
-        };
-        if order != Ordering::Greater {
-            continue;
+        if let Some(installed) = installed {
+            let Some(order) = version::compare(v, installed) else {
+                uncertain = true;
+                continue;
+            };
+            if order != Ordering::Greater {
+                continue;
+            }
         }
         let slot = if pre && !allow_pre {
             &mut skipped
@@ -249,22 +252,53 @@ fn select(
     p
 }
 
+/// Select for installation using the same policy as update planning.
+pub fn select_install(
+    id: &str,
+    installed: Option<&LocalMod>,
+    detail: &Detail,
+    target: &str,
+    allow_pre: bool,
+    multiple_ids: bool,
+    requested: Option<&str>,
+) -> Plan {
+    let fresh = LocalMod {
+        metadata: crate::local::Metadata {
+            modid: Some(id.to_owned()),
+            name: None,
+            version: None,
+            dependencies: None,
+        },
+        path: std::path::PathBuf::new(),
+    };
+    if let Some(local) = installed
+        && local.metadata.version.is_none()
+    {
+        let mut p = empty_plan(local, Status::UnknownOrdering);
+        p.diagnostics.push("installed version is missing".into());
+        return p;
+    }
+    select(
+        installed.unwrap_or(&fresh),
+        detail,
+        target,
+        allow_pre,
+        multiple_ids,
+        requested,
+    )
+}
+
 fn add_dependency_diagnostics(mods: &[LocalMod], target: &str, plans: &mut [Plan]) {
     for (local, plan) in mods.iter().zip(plans) {
         let Some(deps) = &local.metadata.dependencies else {
             continue;
         };
         for (id, required) in deps {
-            let actual = if id.eq_ignore_ascii_case("game") {
-                Some(target)
-            } else if ["survival", "creative", "essentials"]
+            let actual = if ["game", "survival", "creative"]
                 .iter()
                 .any(|builtin| id.eq_ignore_ascii_case(builtin))
             {
-                // Built-in mods are provided by the game but their independent versions are not known.
-                plan.diagnostics
-                    .push(format!("dependency {id}: built-in version not verified"));
-                continue;
+                Some(target)
             } else {
                 let found: Vec<_> = mods
                     .iter()
@@ -344,13 +378,58 @@ mod tests {
             {"modversion":"1.23.0-pre.502","modidstr":"riveratlas","tags":["1.23.0-pre.5"]},
             {"modversion":"1.22.702","modidstr":"riveratlas","tags":["1.22.7"]}]}"#,
         );
-        let p = select(&local, &d, "1.22.8", false, false);
+        let p = select(&local, &d, "1.22.8", false, false, None);
         assert_eq!(p.status, Status::UpdateAvailable);
         assert_eq!(selected(&p), Some("1.22.802"));
         assert_eq!(
-            select(&local, &d, "1.21.0", false, false).status,
+            select(&local, &d, "1.21.0", false, false, None).status,
             Status::NoCompatibleRelease
         );
+    }
+
+    #[test]
+    fn no_exact_match_label_does_not_claim_incompatibility() {
+        assert_eq!(
+            Status::NoCompatibleRelease.label(),
+            "No exact compatibility match"
+        );
+    }
+
+    #[test]
+    fn fresh_install_and_explicit_version_use_update_policy() {
+        let d = detail(
+            r#"{"releases":[
+            {"modversion":"1.0","modidstr":"x","tags":["1.22.8"]},
+            {"modversion":"2.0","modidstr":"x","tags":["1.22.8"]},
+            {"modversion":"3.0","modidstr":"x","tags":["1.22.7"]}
+        ]}"#,
+        );
+        let fresh = select_install("x", None, &d, "1.22.8", false, false, Some("1.0"));
+        assert_eq!(fresh.status, Status::UpdateAvailable);
+        assert_eq!(selected(&fresh), Some("1.0"));
+        let installed = local("x", "2.0");
+        let downgrade = select_install(
+            "x",
+            Some(&installed),
+            &d,
+            "1.22.8",
+            false,
+            false,
+            Some("1.0"),
+        );
+        assert_ne!(downgrade.status, Status::UpdateAvailable);
+        let equal = select_install(
+            "x",
+            Some(&installed),
+            &d,
+            "1.22.8",
+            false,
+            false,
+            Some("2.0"),
+        );
+        assert_eq!(equal.status, Status::UpToDate);
+        let incompatible = select_install("x", None, &d, "1.22.8", false, false, Some("3.0"));
+        assert_eq!(incompatible.status, Status::NoCompatibleRelease);
     }
 
     #[test]
@@ -359,25 +438,25 @@ mod tests {
         let d = detail(
             r#"{"releases":[{"modversion":"2.0.0-rc.2","tags":["1.22.8"]},{"modversion":"1.10.0","tags":["1.22.8"]}]}"#,
         );
-        let p = select(&m, &d, "1.22.8", false, false);
+        let p = select(&m, &d, "1.22.8", false, false, None);
         assert_eq!(p.status, Status::PrereleaseSkipped);
         assert_eq!(selected(&p), Some("2.0.0-rc.2"));
         assert_eq!(
-            select(&m, &d, "1.22.8", true, false).status,
+            select(&m, &d, "1.22.8", true, false, None).status,
             Status::UpdateAvailable
         );
         let old = detail(r#"{"releases":[{"modversion":"1.0.0","tags":["1.22.8"]}]}"#);
-        let p = select(&m, &old, "1.22.8", false, false);
+        let p = select(&m, &old, "1.22.8", false, false, None);
         assert_eq!(p.status, Status::UpToDate);
         assert!(p.selected.is_none());
         let invalid = detail(r#"{"releases":[{"modversion":"latest","tags":["1.22.8"]}]}"#);
         assert_eq!(
-            select(&m, &invalid, "1.22.8", false, false).status,
+            select(&m, &invalid, "1.22.8", false, false, None).status,
             Status::UnknownOrdering
         );
         let missing = detail(r#"{"releases":[{"modversion":"2.0","tags":null}]}"#);
         assert_eq!(
-            select(&m, &missing, "1.22.8", false, false).status,
+            select(&m, &missing, "1.22.8", false, false, None).status,
             Status::UnknownOrdering
         );
     }
@@ -451,7 +530,7 @@ mod tests {
         );
         let d = detail(r#"{"releases":[{"modversion":"2.0","tags":["1.22.8"]}]}"#);
         assert_eq!(
-            select(&mods[0], &d, "1.22.8", false, true).status,
+            select(&mods[0], &d, "1.22.8", false, true, None).status,
             Status::UnknownOrdering
         );
     }

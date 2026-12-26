@@ -78,6 +78,8 @@ pub struct Release {
     pub modversion: Option<String>,
     pub tags: Option<Vec<String>>,
     pub modidstr: Option<String>,
+    pub mainfile: Option<String>,
+    pub filename: Option<String>,
 }
 
 #[derive(Debug)]
@@ -233,12 +235,13 @@ mod tests {
             .modid,
             Some(7)
         );
-        let detail: Envelope<DetailData> = serde_json::from_str(r#"{"statuscode":"200","mod":{"name":"River","releases":[{"releaseid":1,"tags":null,"modversion":"1.22.802"}]}}"#).unwrap();
+        let detail: Envelope<DetailData> = serde_json::from_str(r#"{"statuscode":"200","mod":{"name":"River","releases":[{"releaseid":1,"tags":null,"modversion":"1.22.802","mainfile":"https://mods.vintagestory.at/download/123/mod.zip","filename":"mod.zip"}]}}"#).unwrap();
+        let releases = detail.data.entry.unwrap().releases.unwrap();
+        assert_eq!(releases[0].modversion.as_deref(), Some("1.22.802"));
+        assert_eq!(releases[0].filename.as_deref(), Some("mod.zip"));
         assert_eq!(
-            detail.data.entry.unwrap().releases.unwrap()[0]
-                .modversion
-                .as_deref(),
-            Some("1.22.802")
+            releases[0].mainfile.as_deref(),
+            Some("https://mods.vintagestory.at/download/123/mod.zip")
         );
     }
 }
