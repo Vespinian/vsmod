@@ -1,5 +1,6 @@
 use crate::{
     api::{CatalogMod, Detail, Release},
+    compat::{self, Policy},
     local::LocalMod,
     version,
 };
@@ -32,6 +33,18 @@ impl Status {
             Self::Error => "API or metadata error",
         }
     }
+
+    pub fn label_for(&self, policy: Policy) -> &'static str {
+        if *self == Self::NoCompatibleRelease {
+            match policy {
+                Policy::Strict => self.label(),
+                Policy::Patch => "No matching compatibility tag",
+                Policy::Any => "No eligible release",
+            }
+        } else {
+            self.label()
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -39,6 +52,7 @@ pub struct Plan {
     pub name: String,
     pub installed: Option<String>,
     pub selected: Option<Release>,
+    pub compatibility: Option<compat::Match>,
     pub status: Status,
     pub diagnostics: Vec<String>,
 }
@@ -53,6 +67,7 @@ fn empty_plan(local: &LocalMod, status: Status) -> Plan {
             .unwrap_or_else(|| local.path.display().to_string()),
         installed: local.metadata.version.clone(),
         selected: None,
+        compatibility: None,
         status,
         diagnostics: Vec::new(),
     }
@@ -65,6 +80,7 @@ pub fn plan<F>(
     target: &str,
     pinned: &[String],
     allow_pre: bool,
+    policy: Policy,
     mut detail: F,
 ) -> Vec<Plan>
 where
@@ -106,10 +122,12 @@ where
             plans.push(p);
             continue;
         }
-        let matches: Vec<_> = catalog
+        let mut matches: Vec<_> = catalog
             .iter()
             .filter(|m| m.ids().iter().any(|s| s.eq_ignore_ascii_case(id)))
             .collect();
+        let mut seen = std::collections::HashSet::new();
+        matches.retain(|m| m.modid.is_none_or(|id| seen.insert(id)));
         let entry = match matches.as_slice() {
             [] => {
                 plans.push(empty_plan(local, Status::NotFound));
@@ -138,6 +156,7 @@ where
                 allow_pre,
                 entry.ids().len() > 1,
                 None,
+                policy,
             )),
             Err(e) => {
                 let mut p = empty_plan(local, Status::Error);
@@ -157,6 +176,7 @@ fn select(
     allow_pre: bool,
     multiple_ids: bool,
     requested: Option<&str>,
+    policy: Policy,
 ) -> Plan {
     let mut p = empty_plan(local, Status::NoCompatibleRelease);
     let installed = p.installed.as_deref();
@@ -170,28 +190,22 @@ fn select(
         p.diagnostics.push("release metadata is missing".into());
         return p;
     };
-    let mut stable: Option<&Release> = None;
-    let mut skipped: Option<&Release> = None;
+    let mut stable: Option<(&Release, compat::Match)> = None;
+    let mut skipped: Option<(&Release, compat::Match)> = None;
     let mut compatible = false;
     let mut uncertain = false;
     for release in releases {
         if requested.is_some_and(|v| release.modversion.as_deref() != Some(v)) {
             continue;
         }
-        let Some(tags) = &release.tags else {
-            uncertain = true;
-            continue;
-        };
-        if tags.is_empty() {
-            uncertain = true;
-            continue;
-        }
-        if !tags.iter().any(|tag| tag == target) {
-            if tags.iter().any(|tag| version::is_prerelease(tag).is_none()) {
+        let Some(matched) = compat::match_tags(release.tags.as_deref(), target, policy) else {
+            if release.tags.as_ref().is_none_or(|tags| {
+                tags.is_empty() || tags.iter().any(|tag| version::is_prerelease(tag).is_none())
+            }) {
                 uncertain = true;
             }
             continue;
-        }
+        };
         if multiple_ids && release.modidstr.as_deref().is_none_or(str::is_empty) {
             uncertain = true;
             continue;
@@ -225,11 +239,11 @@ fn select(
         } else {
             &mut stable
         };
-        if slot.as_ref().is_none_or(|old| {
+        if slot.as_ref().is_none_or(|(old, _)| {
             version::compare(v, old.modversion.as_deref().unwrap_or(""))
                 .is_some_and(|o| o == Ordering::Greater)
         }) {
-            *slot = Some(release);
+            *slot = Some((release, matched));
         }
     }
     if uncertain {
@@ -237,15 +251,17 @@ fn select(
         p.diagnostics.push(
             "some release metadata is missing or cannot be ordered; no update selected".into(),
         );
-    } else if let Some(release) = stable {
+    } else if let Some((release, matched)) = stable {
         p.status = Status::UpdateAvailable;
         p.selected = Some(release.clone());
+        p.compatibility = Some(matched);
         p.diagnostics.push(
             "candidate dependencies cannot be verified without inspecting its archive".into(),
         );
-    } else if let Some(release) = skipped {
+    } else if let Some((release, matched)) = skipped {
         p.status = Status::PrereleaseSkipped;
         p.selected = Some(release.clone());
+        p.compatibility = Some(matched);
     } else if compatible {
         p.status = Status::UpToDate;
     }
@@ -253,6 +269,7 @@ fn select(
 }
 
 /// Select for installation using the same policy as update planning.
+#[allow(clippy::too_many_arguments)]
 pub fn select_install(
     id: &str,
     installed: Option<&LocalMod>,
@@ -261,6 +278,7 @@ pub fn select_install(
     allow_pre: bool,
     multiple_ids: bool,
     requested: Option<&str>,
+    policy: Policy,
 ) -> Plan {
     let fresh = LocalMod {
         metadata: crate::local::Metadata {
@@ -285,6 +303,7 @@ pub fn select_install(
         allow_pre,
         multiple_ids,
         requested,
+        policy,
     )
 }
 
@@ -378,11 +397,11 @@ mod tests {
             {"modversion":"1.23.0-pre.502","modidstr":"riveratlas","tags":["1.23.0-pre.5"]},
             {"modversion":"1.22.702","modidstr":"riveratlas","tags":["1.22.7"]}]}"#,
         );
-        let p = select(&local, &d, "1.22.8", false, false, None);
+        let p = select(&local, &d, "1.22.8", false, false, None, Policy::Strict);
         assert_eq!(p.status, Status::UpdateAvailable);
         assert_eq!(selected(&p), Some("1.22.802"));
         assert_eq!(
-            select(&local, &d, "1.21.0", false, false, None).status,
+            select(&local, &d, "1.21.0", false, false, None, Policy::Strict).status,
             Status::NoCompatibleRelease
         );
     }
@@ -396,6 +415,54 @@ mod tests {
     }
 
     #[test]
+    fn hudclock_and_independent_mod_prerelease_policy() {
+        let d = detail(
+            r#"{"releases":[
+            {"modversion":"4.5.3","modidstr":"hudclockpatch","tags":["1.22.7","1.23.0-pre.5"]},
+            {"modversion":"4.6.0-pre.1","modidstr":"hudclockpatch","tags":["1.22.6"]},
+            {"modversion":"4.4.0","modidstr":"hudclockpatch","tags":["1.22.8"]}
+        ]}"#,
+        );
+        let strict = select_install(
+            "hudclockpatch",
+            None,
+            &d,
+            "1.22.8",
+            false,
+            false,
+            None,
+            Policy::Strict,
+        );
+        assert_eq!(selected(&strict), Some("4.4.0"));
+        let patch = select_install(
+            "hudclockpatch",
+            None,
+            &d,
+            "1.22.8",
+            false,
+            false,
+            None,
+            Policy::Patch,
+        );
+        assert_eq!(selected(&patch), Some("4.5.3"));
+        assert_eq!(
+            patch.compatibility,
+            Some(compat::Match::Inferred("1.22.7".into()))
+        );
+        let pre = select_install(
+            "hudclockpatch",
+            None,
+            &d,
+            "1.22.8",
+            true,
+            false,
+            None,
+            Policy::Patch,
+        );
+        assert_eq!(selected(&pre), Some("4.6.0-pre.1"));
+    }
+
+    #[test]
     fn fresh_install_and_explicit_version_use_update_policy() {
         let d = detail(
             r#"{"releases":[
@@ -404,7 +471,16 @@ mod tests {
             {"modversion":"3.0","modidstr":"x","tags":["1.22.7"]}
         ]}"#,
         );
-        let fresh = select_install("x", None, &d, "1.22.8", false, false, Some("1.0"));
+        let fresh = select_install(
+            "x",
+            None,
+            &d,
+            "1.22.8",
+            false,
+            false,
+            Some("1.0"),
+            Policy::Strict,
+        );
         assert_eq!(fresh.status, Status::UpdateAvailable);
         assert_eq!(selected(&fresh), Some("1.0"));
         let installed = local("x", "2.0");
@@ -416,6 +492,7 @@ mod tests {
             false,
             false,
             Some("1.0"),
+            Policy::Strict,
         );
         assert_ne!(downgrade.status, Status::UpdateAvailable);
         let equal = select_install(
@@ -426,9 +503,19 @@ mod tests {
             false,
             false,
             Some("2.0"),
+            Policy::Strict,
         );
         assert_eq!(equal.status, Status::UpToDate);
-        let incompatible = select_install("x", None, &d, "1.22.8", false, false, Some("3.0"));
+        let incompatible = select_install(
+            "x",
+            None,
+            &d,
+            "1.22.8",
+            false,
+            false,
+            Some("3.0"),
+            Policy::Strict,
+        );
         assert_eq!(incompatible.status, Status::NoCompatibleRelease);
     }
 
@@ -438,25 +525,25 @@ mod tests {
         let d = detail(
             r#"{"releases":[{"modversion":"2.0.0-rc.2","tags":["1.22.8"]},{"modversion":"1.10.0","tags":["1.22.8"]}]}"#,
         );
-        let p = select(&m, &d, "1.22.8", false, false, None);
+        let p = select(&m, &d, "1.22.8", false, false, None, Policy::Strict);
         assert_eq!(p.status, Status::PrereleaseSkipped);
         assert_eq!(selected(&p), Some("2.0.0-rc.2"));
         assert_eq!(
-            select(&m, &d, "1.22.8", true, false, None).status,
+            select(&m, &d, "1.22.8", true, false, None, Policy::Strict).status,
             Status::UpdateAvailable
         );
         let old = detail(r#"{"releases":[{"modversion":"1.0.0","tags":["1.22.8"]}]}"#);
-        let p = select(&m, &old, "1.22.8", false, false, None);
+        let p = select(&m, &old, "1.22.8", false, false, None, Policy::Strict);
         assert_eq!(p.status, Status::UpToDate);
         assert!(p.selected.is_none());
         let invalid = detail(r#"{"releases":[{"modversion":"latest","tags":["1.22.8"]}]}"#);
         assert_eq!(
-            select(&m, &invalid, "1.22.8", false, false, None).status,
+            select(&m, &invalid, "1.22.8", false, false, None, Policy::Strict).status,
             Status::UnknownOrdering
         );
         let missing = detail(r#"{"releases":[{"modversion":"2.0","tags":null}]}"#);
         assert_eq!(
-            select(&m, &missing, "1.22.8", false, false, None).status,
+            select(&m, &missing, "1.22.8", false, false, None, Policy::Strict).status,
             Status::UnknownOrdering
         );
     }
@@ -476,15 +563,23 @@ mod tests {
             {"modid":3,"modidstrs":["failure"]},{"modid":4,"modidstrs":["ok"]}
         ]"#,
         );
-        let plans = plan(&mods, &catalog, "1.22.8", &["PINNED".into()], false, |id| {
-            if id == 3 {
-                Err("network failure".into())
-            } else {
-                Ok(detail(
-                    r#"{"releases":[{"modversion":"2.0","tags":["1.22.8"]}]}"#,
-                ))
-            }
-        });
+        let plans = plan(
+            &mods,
+            &catalog,
+            "1.22.8",
+            &["PINNED".into()],
+            false,
+            Policy::Strict,
+            |id| {
+                if id == 3 {
+                    Err("network failure".into())
+                } else {
+                    Ok(detail(
+                        r#"{"releases":[{"modversion":"2.0","tags":["1.22.8"]}]}"#,
+                    ))
+                }
+            },
+        );
         assert_eq!(
             plans.iter().map(|p| &p.status).collect::<Vec<_>>(),
             vec![
@@ -509,7 +604,15 @@ mod tests {
             .into(),
         );
         let mods = vec![m, local("other", "1.0")];
-        let plans = plan(&mods, &[], "1.22.8", &[], false, |_| unreachable!());
+        let plans = plan(
+            &mods,
+            &[],
+            "1.22.8",
+            &[],
+            false,
+            Policy::Strict,
+            |_| unreachable!(),
+        );
         assert!(
             plans[0]
                 .diagnostics
@@ -530,7 +633,7 @@ mod tests {
         );
         let d = detail(r#"{"releases":[{"modversion":"2.0","tags":["1.22.8"]}]}"#);
         assert_eq!(
-            select(&mods[0], &d, "1.22.8", false, true, None).status,
+            select(&mods[0], &d, "1.22.8", false, true, None, Policy::Strict).status,
             Status::UnknownOrdering
         );
     }

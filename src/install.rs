@@ -589,6 +589,212 @@ pub fn data_dir() -> Result<PathBuf> {
         .to_path_buf())
 }
 
+pub fn validate_removal<'a>(
+    mods: &'a [LocalMod],
+    reference: &str,
+    pins: &[String],
+) -> Result<&'a LocalMod> {
+    let mut ids = HashSet::new();
+    for entry in mods {
+        let id = entry
+            .metadata
+            .modid
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .context("cannot check dependencies: an installed mod has no ID")?;
+        ensure!(
+            ids.insert(id.to_lowercase()),
+            "duplicate installed mod ID: {id}"
+        );
+    }
+    let matches: Vec<_> = mods
+        .iter()
+        .filter(|m| {
+            m.metadata
+                .modid
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(reference))
+                || m.metadata
+                    .name
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(reference))
+        })
+        .collect();
+    let m = match matches.as_slice() {
+        [m] => *m,
+        [] => bail!("installed mod not found: {reference}"),
+        _ => bail!("ambiguous installed mod: {reference}"),
+    };
+    let id = m
+        .metadata
+        .modid
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .context("installed mod has no ID")?;
+    ensure!(
+        !pins.iter().any(|p| p.eq_ignore_ascii_case(id)),
+        "{id} is pinned"
+    );
+    ensure!(
+        mods.iter()
+            .filter(|other| other
+                .metadata
+                .modid
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(id)))
+            .count()
+            == 1,
+        "duplicate installed mod ID: {id}"
+    );
+    regular(&m.path).context("unpacked mods and symlinks cannot be removed")?;
+    ensure!(
+        m.path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("zip")),
+        "only ZIP archives can be removed"
+    );
+    for other in mods.iter().filter(|other| other.path != m.path) {
+        ensure!(
+            other
+                .metadata
+                .modid
+                .as_deref()
+                .is_some_and(|id| !id.is_empty()),
+            "cannot check dependencies: an installed mod has no ID"
+        );
+        if other
+            .metadata
+            .dependencies
+            .as_ref()
+            .is_some_and(|deps| deps.keys().any(|dep| dep.eq_ignore_ascii_case(id)))
+        {
+            bail!(
+                "{} depends on {id}; remove or change it first",
+                other
+                    .metadata
+                    .name
+                    .as_deref()
+                    .or(other.metadata.modid.as_deref())
+                    .unwrap_or("another mod")
+            );
+        }
+    }
+    Ok(m)
+}
+
+pub fn remove(
+    dir: &Path,
+    mods: &[LocalMod],
+    reference: &str,
+    pins: &[String],
+    data_dir: &Path,
+) -> Result<PathBuf> {
+    remove_with_hook(dir, mods, reference, pins, data_dir, || Ok(()))
+}
+
+fn remove_with_hook<H: FnOnce() -> Result<()>>(
+    dir: &Path,
+    mods: &[LocalMod],
+    reference: &str,
+    pins: &[String],
+    data_dir: &Path,
+    hook: H,
+) -> Result<PathBuf> {
+    let selected = validate_removal(mods, reference, pins)?;
+    ensure!(
+        selected.path.parent() == Some(dir),
+        "mod is outside Mods directory"
+    );
+    let root = data_dir.join("vsmod/backups");
+    let canonical = dir.canonicalize()?;
+    ensure!(
+        !resolve_future_path(&root)?.starts_with(&canonical),
+        "backup directory must be outside Mods"
+    );
+    fs::create_dir_all(&root)?;
+    ensure!(
+        !root.canonicalize()?.starts_with(&canonical),
+        "backup directory must be outside Mods"
+    );
+    let backup = tempfile::Builder::new()
+        .prefix("remove-")
+        .tempdir_in(&root)?
+        .keep();
+    let saved = backup.join(selected.path.file_name().context("invalid mod filename")?);
+    (|| -> Result<()> {
+        let mut dest = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&saved)?;
+        io::copy(&mut File::open(&selected.path)?, &mut dest)?;
+        dest.sync_all()?;
+        ensure!(
+            same_contents(&selected.path, &saved)?,
+            "mod changed during backup"
+        );
+        let mut manifest = File::create(backup.join("manifest.json"))?;
+        serde_json::to_writer_pretty(
+            &mut manifest,
+            &serde_json::json!({"operation":"remove","original":selected.path,"backup":saved}),
+        )?;
+        manifest.sync_all()?;
+        Ok(())
+    })()
+    .with_context(|| format!("backup failed; partial backup: {}", backup.display()))?;
+    let stage = tempfile::Builder::new()
+        .prefix(".vsmod-remove-")
+        .tempdir_in(dir)?;
+    let current = local::discover(dir)?;
+    ensure!(
+        current.warnings.is_empty()
+            && current.mods.len() == mods.len()
+            && current
+                .mods
+                .iter()
+                .zip(mods)
+                .all(|(a, b)| a.path == b.path && a.metadata == b.metadata),
+        "installed mods changed; backup: {}",
+        backup.display()
+    );
+    validate_removal(&current.mods, reference, pins)?;
+    ensure!(
+        same_contents(&selected.path, &saved)?,
+        "mod changed after backup; backup: {}",
+        backup.display()
+    );
+    let moved = stage.path().join("original.zip");
+    fs::rename(&selected.path, &moved)
+        .with_context(|| format!("cannot move mod; backup: {}", backup.display()))?;
+    let result = (|| -> Result<()> {
+        ensure!(same_contents(&moved, &saved)?, "mod changed during removal");
+        hook()?;
+        ensure!(
+            fs::symlink_metadata(&selected.path).is_err(),
+            "original path unexpectedly exists"
+        );
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let restore = same_contents(&moved, &saved).and_then(|same| {
+            ensure!(same, "original changed; refusing automatic restore");
+            fs::hard_link(&moved, &selected.path).context("cannot restore original")
+        });
+        if let Err(restore) = restore {
+            let stage = stage.keep();
+            bail!(
+                "removal failed: {error:#}; rollback failed: {restore:#}; backup: {}; staging: {}",
+                backup.display(),
+                stage.display()
+            );
+        }
+        bail!(
+            "removal failed: {error:#}; rollback completed; backup: {}",
+            backup.display()
+        );
+    }
+    Ok(backup)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -914,5 +1120,46 @@ mod tests {
                 .next()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn removal_checks_dependents_pins_and_backs_up() {
+        let t = tempfile::tempdir().unwrap();
+        let mods = t.path().join("Mods");
+        fs::create_dir(&mods).unwrap();
+        let a = mods.join("a.zip");
+        let b = mods.join("b.zip");
+        archive(&a, "a", "1.0", serde_json::json!({}));
+        archive(&b, "b", "1.0", serde_json::json!({"a":"1.0"}));
+        let entries = scan(&mods);
+        assert!(validate_removal(&entries, "a", &[]).is_err());
+        assert!(validate_removal(&entries, "b", &["b".into()]).is_err());
+        let backup = remove(&mods, &entries, "b", &[], t.path()).unwrap();
+        assert!(!b.exists());
+        assert!(backup.join("b.zip").exists());
+        assert!(backup.join("manifest.json").exists());
+        assert!(a.exists());
+    }
+
+    #[test]
+    fn removal_refuses_dev_mod_and_restores_after_failure() {
+        let t = tempfile::tempdir().unwrap();
+        let mods = t.path().join("Mods");
+        fs::create_dir(&mods).unwrap();
+        let dev = mods.join("dev");
+        fs::create_dir(&dev).unwrap();
+        fs::write(dev.join("modinfo.json"), r#"{"modid":"dev","version":"1"}"#).unwrap();
+        let path = mods.join("a.zip");
+        archive(&path, "a", "1.0", serde_json::json!({}));
+        let original = fs::read(&path).unwrap();
+        let entries = scan(&mods);
+        assert!(validate_removal(&entries, "dev", &[]).is_err());
+        let error = remove_with_hook(&mods, &entries, "a", &[], t.path(), || {
+            bail!("simulated failure")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("rollback completed"));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(dev.is_dir());
     }
 }

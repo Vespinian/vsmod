@@ -31,6 +31,8 @@ pub struct CatalogMod {
     pub summary: Option<String>,
     pub urlalias: Option<String>,
     pub modidstrs: Option<Vec<String>>,
+    pub author: Option<String>,
+    pub lastreleased: Option<String>,
 }
 
 impl CatalogMod {
@@ -80,6 +82,7 @@ pub struct Release {
     pub modidstr: Option<String>,
     pub mainfile: Option<String>,
     pub filename: Option<String>,
+    pub created: Option<String>,
 }
 
 #[derive(Debug)]
@@ -127,29 +130,69 @@ fn valid_identifier(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-pub fn resolve<'a>(catalog: &'a [CatalogMod], reference: &ModRef) -> Result<&'a CatalogMod> {
+pub fn candidates<'a>(catalog: &'a [CatalogMod], reference: &ModRef) -> Vec<&'a CatalogMod> {
+    let numeric = match reference {
+        ModRef::Id(id) => id.parse::<u64>().ok(),
+        ModRef::Alias(_) => None,
+    };
     let matches: Vec<_> = catalog
         .iter()
-        .filter(|m| match reference {
-            ModRef::Alias(alias) => {
-                m.urlalias
-                    .as_ref()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(alias))
-                    || m.modid.is_some_and(|n| n.to_string() == *alias)
+        .filter(|m| {
+            if let Some(id) = numeric {
+                return m.modid == Some(id);
             }
-            ModRef::Id(id) => {
-                m.urlalias
-                    .as_ref()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(id))
-                    || m.ids().iter().any(|s| s.eq_ignore_ascii_case(id))
-                    || m.modid.is_some_and(|n| n.to_string() == *id)
+            match reference {
+                ModRef::Alias(alias) => {
+                    m.urlalias
+                        .as_ref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(alias))
+                        || m.modid.is_some_and(|n| n.to_string() == *alias)
+                }
+                ModRef::Id(id) => {
+                    m.urlalias
+                        .as_ref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(id))
+                        || m.ids().iter().any(|s| s.eq_ignore_ascii_case(id))
+                        || m.modid.is_some_and(|n| n.to_string() == *id)
+                }
             }
         })
         .collect();
-    match matches.as_slice() {
+    let mut unique = Vec::new();
+    for entry in matches {
+        if !unique
+            .iter()
+            .any(|m: &&CatalogMod| entry.modid.is_some() && m.modid == entry.modid)
+        {
+            unique.push(entry);
+        }
+    }
+    unique
+}
+
+pub fn resolve<'a>(catalog: &'a [CatalogMod], reference: &ModRef) -> Result<&'a CatalogMod> {
+    let unique = candidates(catalog, reference);
+    match unique.as_slice() {
         [entry] => Ok(entry),
         [] => bail!("mod not found on ModDB: {reference:?}"),
-        _ => bail!("ambiguous ModDB identifier {reference:?}; use a numeric ModDB ID"),
+        _ => {
+            let choices = unique
+                .iter()
+                .map(|m| {
+                    format!(
+                        "  {} | IDs: {} | alias: {} | ModDB #{}",
+                        m.name.as_deref().unwrap_or("unnamed"),
+                        m.ids().join(", "),
+                        m.urlalias.as_deref().unwrap_or("none"),
+                        m.modid.map_or_else(|| "unknown".into(), |n| n.to_string())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            bail!(
+                "ambiguous ModDB identifier {reference:?}:\n{choices}\nUse a numeric ModDB ID, an unambiguous internal ID, or a ModDB page URL."
+            )
+        }
     }
 }
 
@@ -242,6 +285,41 @@ mod tests {
         assert_eq!(
             releases[0].mainfile.as_deref(),
             Some("https://mods.vintagestory.at/download/123/mod.zip")
+        );
+    }
+
+    #[test]
+    fn deduplicates_same_moddb_id_but_reports_real_alias_collision() {
+        let catalog: Vec<CatalogMod> = serde_json::from_str(
+            r#"[
+          {"modid":2788,"name":"HUD Clock","urlalias":"hudclock","modidstrs":["hudclockpatch"]},
+          {"modid":2788,"name":"HUD Clock","urlalias":"hudclock","modidstrs":["hudclockpatch"]},
+          {"modid":99,"name":"Simple HUD Clock","urlalias":null,"modidstrs":["hudclock"]}
+        ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve(
+                &catalog,
+                &ModRef::parse("https://mods.vintagestory.at/hudclock").unwrap()
+            )
+            .unwrap()
+            .modid,
+            Some(2788)
+        );
+        assert_eq!(
+            resolve(&catalog, &ModRef::parse("99").unwrap())
+                .unwrap()
+                .modid,
+            Some(99)
+        );
+        let error = format!(
+            "{:#}",
+            resolve(&catalog, &ModRef::parse("hudclock").unwrap()).unwrap_err()
+        );
+        assert!(error.contains("HUD Clock") && error.contains("Simple HUD Clock"));
+        assert!(
+            error.contains("#2788") && error.contains("#99") && error.contains("hudclockpatch")
         );
     }
 }

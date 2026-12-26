@@ -1,4 +1,5 @@
 mod api;
+mod compat;
 mod config;
 mod install;
 mod local;
@@ -6,9 +7,9 @@ mod planner;
 mod version;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use std::{
-    io::{self, IsTerminal, Write},
+    io::{self, BufRead, IsTerminal, Write},
     path::{Path, PathBuf},
 };
 
@@ -21,6 +22,9 @@ struct Cli {
     /// Override the configured target game version
     #[arg(long, global = true)]
     game_version: Option<String>,
+    /// Override the compatibility policy
+    #[arg(long, global = true, value_enum)]
+    compatibility: Option<compat::Policy>,
     #[command(subcommand)]
     command: Command,
 }
@@ -36,7 +40,20 @@ enum Command {
     /// Search ModDB
     Search { query: String },
     /// Show details for a ModDB identifier or URL
-    Info { mod_ref: String },
+    Info {
+        mod_ref: String,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Create or reconfigure the persistent configuration
+    Init,
+    /// Inspect configuration
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+    /// Generate shell completion scripts
+    Completions { shell: clap_complete::Shell },
     /// Install or upgrade a mod
     Install {
         mod_ref: String,
@@ -52,6 +69,9 @@ enum Command {
         /// Include prerelease mod versions
         #[arg(long)]
         allow_prerelease: bool,
+        /// Show detailed diagnostics
+        #[arg(short, long)]
+        verbose: bool,
     },
     /// Update installed mods
     Update {
@@ -62,18 +82,40 @@ enum Command {
         yes: bool,
         #[arg(long)]
         allow_prerelease: bool,
+        /// Show detailed diagnostics
+        #[arg(short, long)]
+        verbose: bool,
     },
-    /// Not yet implemented
-    Remove { mod_ref: String },
-    /// Not yet implemented
-    Pin { mod_ref: String },
-    /// Not yet implemented
+    /// Remove an installed ZIP after backup
+    Remove {
+        mod_ref: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Pin an internal mod ID
+    Pin {
+        mod_ref: Option<String>,
+        #[arg(long, conflicts_with = "mod_ref", required_unless_present = "mod_ref")]
+        list: bool,
+    },
+    /// Remove a pin
     Unpin { mod_ref: String },
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    Show,
+    Path,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let config = config::Config::load()?.with_overrides(cli.mods_dir, cli.game_version);
+    let mut config = config::Config::load()?.with_overrides(cli.mods_dir, cli.game_version);
+    if let Some(policy) = cli.compatibility {
+        config.compatibility = policy;
+    }
     match cli.command {
         Command::List { verbose } => {
             let dir = config.mods_dir.context(
@@ -103,7 +145,7 @@ fn main() -> Result<()> {
                 if verbose {
                     println!("  {}", m.path.display());
                 }
-                if let Some(deps) = m.metadata.dependencies {
+                if let Some(deps) = m.metadata.dependencies.filter(|_| verbose) {
                     for (id, version) in deps {
                         println!("  depends: {id} {version}");
                     }
@@ -139,12 +181,21 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Command::Info { mod_ref } => {
+        Command::Info { mod_ref, all } => {
             let reference = api::ModRef::parse(&mod_ref)?;
             let client = api::Client::new()?;
             let catalog = client.catalog()?;
-            let entry = api::resolve(&catalog, &reference)?;
-            let detail = client.detail(entry.modid.context("ModDB entry has no numeric ID")?)?;
+            let (entry, cached) = resolve_interactive(
+                &catalog,
+                &reference,
+                &client,
+                &config,
+                config.allow_prerelease,
+            )?;
+            let detail = match cached {
+                Some(d) => d,
+                None => client.detail(entry.modid.context("ModDB entry has no numeric ID")?)?,
+            };
             println!(
                 "{} (ModDB #{})",
                 detail.name.as_deref().unwrap_or("unnamed"),
@@ -164,7 +215,9 @@ fn main() -> Result<()> {
                 println!("Target game version: {target} (compatibility not evaluated)");
             }
             println!("Releases:");
-            for release in detail.releases.unwrap_or_default() {
+            let releases = detail.releases.unwrap_or_default();
+            let count = releases.len();
+            for release in releases.into_iter().take(if all { usize::MAX } else { 10 }) {
                 println!(
                     "  {} | game tags: {} | ID: {}",
                     release.modversion.as_deref().unwrap_or("unknown version"),
@@ -180,8 +233,22 @@ fn main() -> Result<()> {
                     println!("    Download: {url}");
                 }
             }
+            if !all && count > 10 {
+                println!("  ... {} more releases; use --all", count - 10);
+            }
         }
-        Command::Check { allow_prerelease } => {
+        Command::Init => initialize(&config)?,
+        Command::Config { command } => match command {
+            ConfigCommand::Path => println!("{}", config::Config::path()?.display()),
+            ConfigCommand::Show => print!("{}", toml::to_string_pretty(&config)?),
+        },
+        Command::Completions { shell } => {
+            clap_complete::generate(shell, &mut Cli::command(), "vsmod", &mut io::stdout());
+        }
+        Command::Check {
+            allow_prerelease,
+            verbose,
+        } => {
             let dir = config.mods_dir.as_deref().context(
                 "mods directory is not configured; set mods_dir in the config or pass --mods-dir",
             )?;
@@ -196,6 +263,7 @@ fn main() -> Result<()> {
                     "unsupported target game version {target:?}; use a numeric version such as 1.22.8"
                 );
             }
+            show_policy(target, config.compatibility);
             let scan = local::discover(dir)?;
             for warning in &scan.warnings {
                 eprintln!("warning: {warning}");
@@ -210,9 +278,9 @@ fn main() -> Result<()> {
                 target,
                 &config.pinned_mods,
                 allow_prerelease || config.allow_prerelease,
+                config.compatibility,
                 |id| client.detail(id).map_err(|e| format!("{e:#}")),
             );
-            println!("Target game version: {target}\n");
             let name_width = plans
                 .iter()
                 .map(|p| p.name.chars().count())
@@ -251,10 +319,15 @@ fn main() -> Result<()> {
                         .as_ref()
                         .and_then(|r| r.modversion.as_deref())
                         .unwrap_or("-"),
-                    p.status.label()
+                    p.status.label_for(config.compatibility)
                 );
+                if let Some(matched) = &p.compatibility {
+                    println!("  compatibility: {matched}");
+                }
                 for diagnostic in &p.diagnostics {
-                    println!("  ! {diagnostic}");
+                    if verbose || !diagnostic.starts_with("candidate dependencies cannot") {
+                        println!("  ! {diagnostic}");
+                    }
                 }
             }
             let updates = plans
@@ -270,6 +343,7 @@ fn main() -> Result<()> {
             allow_prerelease,
         } => {
             let (dir, target) = execution_config(&config)?;
+            show_policy(target, config.compatibility);
             let scan = safe_scan(dir)?;
             let (reference, requested) = match mod_ref.rsplit_once('@') {
                 Some((name, version)) if !name.is_empty() && !version.is_empty() => {
@@ -281,7 +355,13 @@ fn main() -> Result<()> {
             let parsed = api::ModRef::parse(reference)?;
             let client = api::Client::new()?;
             let catalog = client.catalog()?;
-            let entry = api::resolve(&catalog, &parsed)?;
+            let (entry, cached) = resolve_interactive(
+                &catalog,
+                &parsed,
+                &client,
+                &config,
+                allow_prerelease || config.allow_prerelease,
+            )?;
             let id = select_id(entry, &parsed, &scan.mods)?;
             if config
                 .pinned_mods
@@ -305,7 +385,10 @@ fn main() -> Result<()> {
                 [m] => Some(*m),
                 _ => bail!("multiple installed copies of {id}; resolve manually"),
             };
-            let detail = client.detail(entry.modid.context("ModDB entry has no numeric ID")?)?;
+            let detail = match cached {
+                Some(d) => d,
+                None => client.detail(entry.modid.context("ModDB entry has no numeric ID")?)?,
+            };
             let plan = planner::select_install(
                 &id,
                 previous,
@@ -314,6 +397,7 @@ fn main() -> Result<()> {
                 allow_prerelease || config.allow_prerelease,
                 entry.ids().len() > 1,
                 requested,
+                config.compatibility,
             );
             if plan.status != planner::Status::UpdateAvailable {
                 if let (Some(wanted), Some(installed)) = (
@@ -325,13 +409,16 @@ fn main() -> Result<()> {
                 }
                 bail!(
                     "cannot install {id}: {}{}",
-                    plan.status.label(),
+                    plan.status.label_for(config.compatibility),
                     if plan.diagnostics.is_empty() {
                         String::new()
                     } else {
                         format!(" ({})", plan.diagnostics.join("; "))
                     }
                 );
+            }
+            if let Some(matched) = &plan.compatibility {
+                println!("Compatibility: {matched}");
             }
             let change = install::Change {
                 id,
@@ -345,14 +432,24 @@ fn main() -> Result<()> {
             dry_run,
             yes,
             allow_prerelease,
+            verbose,
         } => {
             let (dir, target) = execution_config(&config)?;
+            show_policy(target, config.compatibility);
             let scan = safe_scan(dir)?;
             let client = api::Client::new()?;
             let catalog = client.catalog()?;
+            let mut cached_detail = None;
             let selected_id = if let Some(reference) = mod_ref {
                 let parsed = api::ModRef::parse(&reference)?;
-                let entry = api::resolve(&catalog, &parsed)?;
+                let (entry, cached) = resolve_interactive(
+                    &catalog,
+                    &parsed,
+                    &client,
+                    &config,
+                    allow_prerelease || config.allow_prerelease,
+                )?;
+                cached_detail = cached.and_then(|d| entry.modid.map(|id| (id, d)));
                 Some(select_id(entry, &parsed, &scan.mods)?)
             } else {
                 None
@@ -363,7 +460,17 @@ fn main() -> Result<()> {
                 target,
                 &config.pinned_mods,
                 allow_prerelease || config.allow_prerelease,
-                |id| client.detail(id).map_err(|e| format!("{e:#}")),
+                config.compatibility,
+                |id| {
+                    if cached_detail
+                        .as_ref()
+                        .is_some_and(|(cached_id, _)| *cached_id == id)
+                    {
+                        Ok(cached_detail.take().unwrap().1)
+                    } else {
+                        client.detail(id).map_err(|e| format!("{e:#}"))
+                    }
+                },
             );
             let mut changes = Vec::new();
             let mut seen_selected = false;
@@ -377,15 +484,26 @@ fn main() -> Result<()> {
                 }
                 seen_selected = true;
                 if p.status == planner::Status::UpdateAvailable {
+                    if let Some(matched) = &p.compatibility {
+                        println!("{id}: compatibility {matched}");
+                    }
                     changes.push(install::Change {
                         id: id.to_owned(),
                         release: p.selected.context("selected release missing")?,
                         previous: Some(m.path.clone()),
                     });
                 } else {
-                    println!("{}: {}", p.name, p.status.label());
+                    println!("{}: {}", p.name, p.status.label_for(config.compatibility));
+                    if verbose {
+                        for diagnostic in &p.diagnostics {
+                            println!("  ! {diagnostic}");
+                        }
+                    }
                     if selected_id.is_some() && !matches!(p.status, planner::Status::UpToDate) {
-                        bail!("cannot update {id}: {}", p.status.label());
+                        bail!(
+                            "cannot update {id}: {}",
+                            p.status.label_for(config.compatibility)
+                        );
                     }
                 }
             }
@@ -398,7 +516,86 @@ fn main() -> Result<()> {
                 run_changes(dir, target, &scan.mods, &changes, dry_run, yes)?;
             }
         }
-        _ => bail!("this command is not implemented yet; no changes were made"),
+        Command::Pin { mod_ref, list } => {
+            if list {
+                if config.pinned_mods.is_empty() {
+                    println!("No pinned mods.");
+                }
+                for id in &config.pinned_mods {
+                    println!("{id}");
+                }
+            } else {
+                let id = canonical_pin(
+                    mod_ref
+                        .as_deref()
+                        .context("supply a mod identifier or --list")?,
+                    &config,
+                )?;
+                let changed = config::set_pins(&config::Config::path()?, &id, true)?;
+                println!(
+                    "{}",
+                    if changed {
+                        format!("Pinned {id}.")
+                    } else {
+                        format!("{id} is already pinned.")
+                    }
+                );
+            }
+        }
+        Command::Unpin { mod_ref } => {
+            let id = match canonical_pin(&mod_ref, &config) {
+                Ok(id) => id,
+                Err(error) if error.to_string().starts_with("mod not found on ModDB:") => {
+                    println!("{mod_ref} was not pinned.");
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            let changed = config::set_pins(&config::Config::path()?, &id, false)?;
+            println!(
+                "{}",
+                if changed {
+                    format!("Unpinned {id}.")
+                } else {
+                    format!("{id} was not pinned.")
+                }
+            );
+        }
+        Command::Remove {
+            mod_ref,
+            dry_run,
+            yes,
+        } => {
+            let dir = config
+                .mods_dir
+                .as_deref()
+                .context("set mods_dir or pass --mods-dir")?;
+            let scan = safe_scan(dir)?;
+            let selected = install::validate_removal(&scan.mods, &mod_ref, &config.pinned_mods)?;
+            println!(
+                "Remove {} ({}) {}",
+                selected.metadata.name.as_deref().unwrap_or("unnamed"),
+                selected.metadata.modid.as_deref().unwrap_or("?"),
+                selected.path.display()
+            );
+            println!(
+                "WARNING: removing world-generation or content mods may affect existing saves. Close Vintage Story first."
+            );
+            if dry_run {
+                println!("Dry run: no files modified.");
+            } else if confirm(yes)? {
+                let backup = install::remove(
+                    dir,
+                    &scan.mods,
+                    &mod_ref,
+                    &config.pinned_mods,
+                    &install::data_dir()?,
+                )?;
+                println!("Removed. Backup: {}", backup.display());
+            } else {
+                println!("Cancelled. No files modified.");
+            }
+        }
     }
     Ok(())
 }
@@ -416,6 +613,310 @@ fn execution_config(config: &config::Config) -> Result<(&Path, &str)> {
         bail!("unsupported target game version {version:?}");
     }
     Ok((dir, version))
+}
+
+fn show_policy(target: &str, policy: compat::Policy) {
+    println!("Target game version: {target} | compatibility: {policy}");
+    if policy == compat::Policy::Any {
+        eprintln!(
+            "WARNING: compatibility filtering is disabled; releases may not work with this game version."
+        );
+    }
+}
+
+fn confirm(yes: bool) -> Result<bool> {
+    if yes {
+        return Ok(true);
+    }
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        bail!("noninteractive execution requires --yes");
+    }
+    print!("Apply these changes? [y/N] ");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn prompt(label: &str, default: &str) -> Result<String> {
+    print!("{label} [{default}]: ");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    let answer = answer.trim();
+    Ok(if answer.is_empty() {
+        default.to_owned()
+    } else {
+        answer.to_owned()
+    })
+}
+
+fn initialize(config: &config::Config) -> Result<()> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        bail!("init requires an interactive terminal");
+    }
+    let path = config::Config::path()?;
+    let exists = std::fs::symlink_metadata(&path).is_ok();
+    if exists {
+        println!(
+            "Configuration already exists at {}. Reconfigure it?",
+            path.display()
+        );
+        if !confirm(false)? {
+            println!("Cancelled. Configuration unchanged.");
+            return Ok(());
+        }
+    }
+    let suggestion = directories::BaseDirs::new()
+        .context("cannot determine home directory")?
+        .home_dir()
+        .join(".config/VintagestoryData/Mods");
+    let default_dir = config
+        .mods_dir
+        .as_deref()
+        .unwrap_or(&suggestion)
+        .to_string_lossy();
+    let dir = prompt("Mods directory", &default_dir)?;
+    if !Path::new(&dir).is_dir() {
+        bail!("mods directory does not exist or is not a directory: {dir}");
+    }
+    let target = prompt(
+        "Target game version",
+        config.game_version.as_deref().unwrap_or(""),
+    )?;
+    if version::is_prerelease(&target).is_none() {
+        bail!("invalid game version: {target:?}");
+    }
+    let default_policy = if exists {
+        config.compatibility
+    } else {
+        compat::Policy::Patch
+    };
+    let policy = prompt(
+        "Compatibility (strict/patch/any)",
+        &default_policy.to_string(),
+    )?;
+    let policy = match policy.as_str() {
+        "strict" => compat::Policy::Strict,
+        "patch" => compat::Policy::Patch,
+        "any" => {
+            eprintln!("WARNING: any disables game compatibility filtering.");
+            compat::Policy::Any
+        }
+        _ => bail!("unknown compatibility policy: {policy}"),
+    };
+    let prerelease = prompt(
+        "Allow prerelease mods (yes/no)",
+        if config.allow_prerelease { "yes" } else { "no" },
+    )?;
+    let prerelease = match prerelease.to_ascii_lowercase().as_str() {
+        "yes" | "y" => true,
+        "no" | "n" => false,
+        _ => bail!("enter yes or no"),
+    };
+    config::initialize_file(&path, Path::new(&dir), &target, policy, prerelease, exists)?;
+    println!("Configuration saved to {}", path.display());
+    Ok(())
+}
+
+fn canonical_pin(reference: &str, config: &config::Config) -> Result<String> {
+    let parsed = api::ModRef::parse(reference)?;
+    let client = api::Client::new()?;
+    let catalog = client.catalog()?;
+    let installed = match config.mods_dir.as_deref() {
+        Some(dir) => local::discover(dir)?.mods,
+        None => Vec::new(),
+    };
+    match resolve_interactive(&catalog, &parsed, &client, config, config.allow_prerelease) {
+        Ok((entry, _)) => select_id(entry, &parsed, &installed),
+        Err(error) if error.to_string().starts_with("mod not found on ModDB:") => {
+            let matches: Vec<_> = installed
+                .iter()
+                .filter(|m| {
+                    m.metadata
+                        .modid
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(reference))
+                })
+                .collect();
+            match matches.as_slice() {
+                [m] => Ok(m.metadata.modid.clone().unwrap()),
+                [] => match config
+                    .pinned_mods
+                    .iter()
+                    .find(|id| id.eq_ignore_ascii_case(reference))
+                {
+                    Some(id) => Ok(id.clone()),
+                    None => Err(error),
+                },
+                _ => bail!("duplicate installed mod ID: {reference}"),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn resolve_interactive<'a>(
+    catalog: &'a [api::CatalogMod],
+    reference: &api::ModRef,
+    client: &api::Client,
+    config: &config::Config,
+    allow_pre: bool,
+) -> Result<(&'a api::CatalogMod, Option<api::Detail>)> {
+    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+    resolve_prompt(
+        catalog,
+        reference,
+        config,
+        allow_pre,
+        interactive,
+        &mut io::stdin().lock(),
+        &mut io::stdout().lock(),
+        |id| client.detail(id),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_prompt<'a, R: BufRead, W: Write, F: FnMut(u64) -> Result<api::Detail>>(
+    catalog: &'a [api::CatalogMod],
+    reference: &api::ModRef,
+    config: &config::Config,
+    allow_pre: bool,
+    interactive: bool,
+    input: &mut R,
+    output: &mut W,
+    mut detail: F,
+) -> Result<(&'a api::CatalogMod, Option<api::Detail>)> {
+    let choices = api::candidates(catalog, reference);
+    if choices.len() <= 1 || !interactive {
+        return Ok((api::resolve(catalog, reference)?, None));
+    }
+    if config.compatibility == compat::Policy::Any {
+        writeln!(
+            output,
+            "WARNING: compatibility filtering is disabled; releases may not work with the target game version."
+        )?;
+    }
+    writeln!(output, "Multiple ModDB entries match; choose one:")?;
+    let mut details = Vec::new();
+    for (index, entry) in choices.iter().enumerate() {
+        let data = entry.modid.and_then(|id| detail(id).ok());
+        let author = entry
+            .author
+            .as_deref()
+            .or_else(|| data.as_ref().and_then(|d| d.author.as_deref()))
+            .unwrap_or("unknown");
+        writeln!(
+            output,
+            "  {}. {} | author: {} | IDs: {} | alias: {} | ModDB #{}",
+            index + 1,
+            entry.name.as_deref().unwrap_or("unnamed"),
+            author,
+            if entry.ids().is_empty() {
+                "unknown".into()
+            } else {
+                entry.ids().join(", ")
+            },
+            entry.urlalias.as_deref().unwrap_or("none"),
+            entry
+                .modid
+                .map_or_else(|| "unknown".into(), |id| id.to_string())
+        )?;
+        let latest = data
+            .as_ref()
+            .and_then(|d| d.releases.as_ref())
+            .and_then(|releases| {
+                if releases.len() == 1 {
+                    releases.first()
+                } else if releases.iter().all(|r| r.created.is_some()) {
+                    releases.iter().max_by_key(|r| r.created.as_deref())
+                } else {
+                    None
+                }
+            });
+        let published = latest
+            .and_then(|r| r.modversion.as_deref())
+            .unwrap_or("unknown");
+        let date = entry
+            .lastreleased
+            .as_deref()
+            .or_else(|| latest.and_then(|r| r.created.as_deref()))
+            .unwrap_or("unknown");
+        writeln!(
+            output,
+            "     latest published: {published} | last release: {date}"
+        )?;
+        match (&data, config.game_version.as_deref()) {
+            (Some(data), Some(target)) => {
+                let ids = match select_id(entry, reference, &[]) {
+                    Ok(id) => vec![id],
+                    Err(_) => entry.ids().to_vec(),
+                };
+                if ids.is_empty() {
+                    writeln!(output, "     latest eligible: unknown (no internal ID)")?;
+                }
+                for id in ids {
+                    let p = planner::select_install(
+                        &id,
+                        None,
+                        data,
+                        target,
+                        allow_pre,
+                        entry.ids().len() > 1,
+                        None,
+                        config.compatibility,
+                    );
+                    if p.status == planner::Status::UpdateAvailable {
+                        writeln!(
+                            output,
+                            "     latest eligible for {id}: {} | compatibility: {}",
+                            p.selected
+                                .as_ref()
+                                .and_then(|r| r.modversion.as_deref())
+                                .unwrap_or("unknown"),
+                            p.compatibility
+                                .as_ref()
+                                .map_or_else(|| "unknown".to_owned(), ToString::to_string)
+                        )?;
+                    } else {
+                        writeln!(
+                            output,
+                            "     latest eligible for {id}: none | {}",
+                            p.status.label_for(config.compatibility)
+                        )?;
+                    }
+                }
+            }
+            (None, _) => writeln!(output, "     release metadata unavailable")?,
+            (_, None) => writeln!(
+                output,
+                "     latest eligible: unknown (target game version not configured)"
+            )?,
+        }
+        details.push(data);
+    }
+    loop {
+        write!(output, "Choose 1-{} or q to cancel: ", choices.len())?;
+        output.flush()?;
+        let mut line = String::new();
+        if input.read_line(&mut line)? == 0
+            || matches!(
+                line.trim().to_ascii_lowercase().as_str(),
+                "q" | "quit" | "cancel"
+            )
+        {
+            bail!("selection cancelled; no changes made");
+        }
+        if let Ok(n) = line.trim().parse::<usize>()
+            && (1..=choices.len()).contains(&n)
+        {
+            return Ok((choices[n - 1], details[n - 1].take()));
+        }
+        writeln!(output, "Invalid selection; enter a listed number or q.")?;
+    }
 }
 
 fn safe_scan(dir: &Path) -> Result<local::Scan> {
@@ -506,18 +1007,9 @@ fn run_changes(
         );
         return Ok(());
     }
-    if !yes {
-        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-            bail!("noninteractive execution requires --yes");
-        }
-        print!("Apply these changes? [y/N] ");
-        io::stdout().flush()?;
-        let mut answer = String::new();
-        io::stdin().read_line(&mut answer)?;
-        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-            println!("Cancelled. No files modified.");
-            return Ok(());
-        }
+    if !confirm(yes)? {
+        println!("Cancelled. No files modified.");
+        return Ok(());
     }
     let backups = install::execute(
         dir,
@@ -552,5 +1044,75 @@ mod tests {
         };
         run_changes(t.path(), "1.22.8", &[], &[change], true, false).unwrap();
         assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 0);
+    }
+
+    fn ambiguous_catalog() -> Vec<api::CatalogMod> {
+        serde_json::from_str(r#"[
+          {"modid":2788,"name":"HUD Clock","author":"Alice","urlalias":"hudclock","modidstrs":["hudclockpatch"],"lastreleased":"2026-01-01"},
+          {"modid":99,"name":"Simple HUD Clock","author":"Bob","urlalias":null,"modidstrs":["hudclock"]}
+        ]"#).unwrap()
+    }
+
+    #[test]
+    fn interactive_selection_retries_and_continues_with_chosen_entry() {
+        let catalog = ambiguous_catalog();
+        let reference = api::ModRef::parse("hudclock").unwrap();
+        let config = config::Config {
+            game_version: Some("1.22.8".into()),
+            compatibility: compat::Policy::Patch,
+            ..Default::default()
+        };
+        let mut input = io::Cursor::new(b"invalid\n4\n2\n");
+        let mut output = Vec::new();
+        let (entry, cached) = resolve_prompt(&catalog, &reference, &config, false, true, &mut input, &mut output, |id| {
+            if id == 99 { bail!("offline") }
+            Ok(serde_json::from_str(r#"{"releases":[{"modversion":"4.5.3","tags":["1.22.7","1.23.0-pre.5"],"modidstr":"hudclockpatch","created":"2026-01-01"}]}"#).unwrap())
+        }).unwrap();
+        assert_eq!(entry.modid, Some(99));
+        assert_eq!(select_id(entry, &reference, &[]).unwrap(), "hudclock");
+        assert!(cached.is_none());
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("inferred from 1.22.7"));
+        assert!(output.contains("4.5.3"));
+        assert!(output.contains("release metadata unavailable"));
+        assert!(output.contains("Invalid selection"));
+    }
+
+    #[test]
+    fn selection_cancel_and_noninteractive_flags_never_choose() {
+        let catalog = ambiguous_catalog();
+        let reference = api::ModRef::parse("hudclock").unwrap();
+        let config = config::Config::default();
+        let mut output = Vec::new();
+        let error = resolve_prompt(
+            &catalog,
+            &reference,
+            &config,
+            false,
+            true,
+            &mut io::Cursor::new(b"q\n"),
+            &mut output,
+            |_| bail!("metadata unavailable"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        for flags in [
+            vec!["install", "hudclock", "--yes"],
+            vec!["install", "hudclock", "--dry-run"],
+        ] {
+            assert!(Cli::try_parse_from(std::iter::once("vsmod").chain(flags)).is_ok());
+            let error = resolve_prompt(
+                &catalog,
+                &reference,
+                &config,
+                false,
+                false,
+                &mut io::Cursor::new(b"1\n"),
+                &mut Vec::new(),
+                |_| panic!("noninteractive metadata fetch"),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("ambiguous"));
+        }
     }
 }
