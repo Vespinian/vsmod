@@ -42,7 +42,7 @@ For manual recovery, close the game, inspect the reported backup directory's `ma
 - `strict` requires an exact game-version tag. `patch` also accepts an earlier stable patch in the same major/minor series; this is an inference, **not a compatibility guarantee**. Newer patches and prerelease tags are not used for inference; an exact prerelease tag is accepted. vsmod chooses the newest eligible mod version, not the closest game tag. `any` explicitly bypasses tag filtering and prints a warning. Compatibility is shown as exact, inferred, or overridden.
 - `--compatibility strict|patch|any` overrides configuration. Existing configurations without this field retain `strict`; `init` defaults new configurations to `patch`. Missing, empty, or unrecognized tags can make strict or patch selection uncertain. Mod-version prerelease filtering is independent of game tags.
 - Mod versions are compared as dot-separated unsigned integer components, with missing trailing components treated as zero. Recognized prerelease suffixes are `-alpha`, `-beta`, `-pre`, and `-rc`, optionally followed by numeric components such as `.1` or `2`; their order is alpha < beta < pre < rc < stable. A higher numeric core sorts ahead of a lower one. Unsupported syntax, missing versions, and integer overflow are unordered: vsmod reports uncertainty rather than selecting a potentially unsafe update.
-- Prereleases are excluded by default. `check --allow-prerelease` enables them for that run; otherwise `allow_prerelease` in the configuration controls the policy. Only newer releases are proposed; a newer compatible prerelease is shown as skipped when no eligible update is proposed.
+- `allow_prerelease` accepts `"auto"`, `"always"`, or `"never"`. Auto allows prerelease mods for a prerelease or release-candidate target game, and otherwise excludes them. Newly initialized configurations use auto; existing configurations without the setting retain the previous never behavior. Legacy boolean `true` means always and `false` means never. `--allow-prerelease` on check/install/update explicitly enables prerelease mods for that invocation. Prerelease policy does not bypass game compatibility. Only newer releases are proposed.
 - Candidate releases on a multi-ID ModDB page must identify the installed mod. Candidate archive dependencies are checked after downloading and before any installed files are changed.
 - Dependency requirements are treated as minimum versions where comparable. `game`, `survival`, and `creative` use the configured target as their **declared** version; this is not independent verification of installed game binaries. `essentials` is not a separate built-in ID. Missing, duplicate, older, and unorderable dependencies block execution. Dependency installation is not automatic.
 
@@ -52,13 +52,16 @@ Run `vsmod init` interactively to create `$XDG_CONFIG_HOME/vsmod/config.toml` (n
 
 ```toml
 mods_dir = "/path/to/VintagestoryData/Mods"
-game_version = "1.22.8"
+game_version = "auto"
+game_dir = "/path/to/vintagestory"
 pinned_mods = ["terraprety"]
-allow_prerelease = false
+allow_prerelease = "auto"
 compatibility = "patch"
 ```
 
-There is no hardcoded mods directory or game version. `--mods-dir`, `--game-version`, and `--compatibility` override file settings and can appear before or after a subcommand. The target game version is supplied by the user; vsmod does not independently verify it against game binaries. No reliable inexpensive portable version file was established for the inspected installation, and stale logs are not treated as authoritative. Automatic detection is deferred.
+For a fixed target instead, set `game_version = "1.22.8"`; `game_dir` is not required. There is no hardcoded mods directory, installation directory, or game version. `--mods-dir`, `--game-version`, and `--compatibility` override file settings and can appear before or after a subcommand. A CLI game-version override takes precedence over both fixed and automatic configuration.
+
+In automatic mode, vsmod reads the single `assets/version-<version>.txt` marker from `game_dir`, which must also contain `VintagestoryAPI.dll`. The Mods directory is independent of the game installation directory. `init` suggests known Linux installation locations and accepts a custom directory. Missing, malformed, or multiple markers cause an error rather than a fallback; older installations may not have a marker. The marker indicates the **assets version**, not independent verification that all game binaries match. vsmod does not use logs or execute the game. `config show` displays the effective version, source, and configured/effective prerelease policies; a failed detection is shown as unavailable.
 
 ### Shell completion
 
@@ -83,10 +86,10 @@ cargo test
 
 ## Future milestones
 
-Future work includes automatic game-version detection and stronger interruption recovery. Do not assume strict SemVer; never modify saves or ModConfig files. Local-only mods must remain supported.
+Future work includes stronger interruption recovery and independent verification of installation binaries. Do not assume strict SemVer; never modify saves or ModConfig files. Local-only mods must remain supported.
 
 ## ModDB observations and open questions
 
 The observed catalog uses `statuscode` and `mods`; individual results may have null aliases, multiple internal IDs, or no IDs. Detail uses `mod` and release-specific game-version `tags`. Numeric mod IDs worked for detail lookup. Slugs and internal IDs can differ or collide across entries: `hudclock` is an alias for HUD Clock (#2788) and an internal ID for Simple HUD Clock (#99). In a terminal, ambiguous references show a numbered list with available release and compatibility information; choose a number or enter `q` to cancel. `--yes` never chooses a candidate automatically. Noninteractive use reports the candidates and requires a numeric ModDB ID, unambiguous internal ID, or page URL. The complete compatibility semantics of tags and prerelease identification are not established. Search currently retrieves the full catalog rather than relying on unverified filtering or pagination behavior.
 
-The official sources for [Essentials](https://github.com/anegostudios/vsessentialsmod/blob/master/Properties/AssemblyInfo.cs), [Survival](https://github.com/anegostudios/vssurvivalmod/blob/master/Properties/AssemblyInfo.cs), and [Creative](https://github.com/anegostudios/vscreativemod/blob/master/Properties/AssemblyInfo.cs) identify their mod IDs as `game`, `survival`, and `creative`, respectively, and use `GameVersion.ShortGameVersion` for their versions. The Essentials DLL is not evidence of a separate built-in mod ID named `essentials`. These are assembly attributes, not root `modinfo.json` files in the user Mods directory. A configured target game version is not proof of the versions or presence of the actual installed assemblies. Automatic game version detection is deferred.
+The official sources for [Essentials](https://github.com/anegostudios/vsessentialsmod/blob/master/Properties/AssemblyInfo.cs), [Survival](https://github.com/anegostudios/vssurvivalmod/blob/master/Properties/AssemblyInfo.cs), and [Creative](https://github.com/anegostudios/vscreativemod/blob/master/Properties/AssemblyInfo.cs) identify their mod IDs as `game`, `survival`, and `creative`, respectively, and use `GameVersion.ShortGameVersion` for their versions. The Essentials DLL is not evidence of a separate built-in mod ID named `essentials`. These are assembly attributes, not root `modinfo.json` files in the user Mods directory. A target derived from the assets marker is not proof of the versions of the actual installed assemblies.

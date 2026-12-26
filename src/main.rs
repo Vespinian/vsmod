@@ -1,6 +1,7 @@
 mod api;
 mod compat;
 mod config;
+mod detect;
 mod install;
 mod local;
 mod planner;
@@ -112,7 +113,8 @@ enum ConfigCommand {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let mut config = config::Config::load()?.with_overrides(cli.mods_dir, cli.game_version);
+    let cli_game_version = cli.game_version;
+    let mut config = config::Config::load()?.with_overrides(cli.mods_dir, None);
     if let Some(policy) = cli.compatibility {
         config.compatibility = policy;
     }
@@ -182,6 +184,11 @@ fn main() -> Result<()> {
             }
         }
         Command::Info { mod_ref, all } => {
+            let target = config.resolve_target(cli_game_version.as_deref()).ok();
+            let allow_pre = target
+                .as_ref()
+                .and_then(|t| config.allow_prerelease.allows(&t.version).ok())
+                .unwrap_or(false);
             let reference = api::ModRef::parse(&mod_ref)?;
             let client = api::Client::new()?;
             let catalog = client.catalog()?;
@@ -190,7 +197,8 @@ fn main() -> Result<()> {
                 &reference,
                 &client,
                 &config,
-                config.allow_prerelease,
+                target.as_ref().map(|t| t.version.as_str()),
+                allow_pre,
             )?;
             let detail = match cached {
                 Some(d) => d,
@@ -211,8 +219,11 @@ fn main() -> Result<()> {
             if let Some(side) = &detail.side {
                 println!("Side: {side}");
             }
-            if let Some(target) = &config.game_version {
-                println!("Target game version: {target} (compatibility not evaluated)");
+            if let Some(target) = &target {
+                println!(
+                    "Target game version: {} ({}, compatibility not evaluated)",
+                    target.version, target.source
+                );
             }
             println!("Releases:");
             let releases = detail.releases.unwrap_or_default();
@@ -240,7 +251,31 @@ fn main() -> Result<()> {
         Command::Init => initialize(&config)?,
         Command::Config { command } => match command {
             ConfigCommand::Path => println!("{}", config::Config::path()?.display()),
-            ConfigCommand::Show => print!("{}", toml::to_string_pretty(&config)?),
+            ConfigCommand::Show => {
+                print!("{}", toml::to_string_pretty(&config)?);
+                match config.resolve_target(cli_game_version.as_deref()) {
+                    Ok(target) => {
+                        println!(
+                            "Effective game version: {} ({})",
+                            target.version, target.source
+                        );
+                        println!("Configured prerelease policy: {}", config.allow_prerelease);
+                        println!(
+                            "Effective prerelease policy: {}",
+                            if config.allow_prerelease.allows(&target.version)? {
+                                "always"
+                            } else {
+                                "never"
+                            }
+                        );
+                    }
+                    Err(error) => {
+                        println!("Effective game version: unavailable ({error:#})");
+                        println!("Configured prerelease policy: {}", config.allow_prerelease);
+                        println!("Effective prerelease policy: unavailable");
+                    }
+                }
+            }
         },
         Command::Completions { shell } => {
             clap_complete::generate(shell, &mut Cli::command(), "vsmod", &mut io::stdout());
@@ -252,18 +287,11 @@ fn main() -> Result<()> {
             let dir = config.mods_dir.as_deref().context(
                 "mods directory is not configured; set mods_dir in the config or pass --mods-dir",
             )?;
-            let target = config.game_version.as_deref().context(
-                "target game version is not configured; set game_version in the config or pass --game-version",
-            )?;
-            if target.trim().is_empty() {
-                bail!("target game version cannot be empty");
-            }
-            if version::is_prerelease(target).is_none() {
-                bail!(
-                    "unsupported target game version {target:?}; use a numeric version such as 1.22.8"
-                );
-            }
+            let resolved = config.resolve_target(cli_game_version.as_deref())?;
+            let target = resolved.version.as_str();
+            let allow_pre = allow_prerelease || config.allow_prerelease.allows(target)?;
             show_policy(target, config.compatibility);
+            println!("Target source: {}", resolved.source);
             let scan = local::discover(dir)?;
             for warning in &scan.warnings {
                 eprintln!("warning: {warning}");
@@ -277,7 +305,7 @@ fn main() -> Result<()> {
                 &catalog,
                 target,
                 &config.pinned_mods,
-                allow_prerelease || config.allow_prerelease,
+                allow_pre,
                 config.compatibility,
                 |id| client.detail(id).map_err(|e| format!("{e:#}")),
             );
@@ -342,8 +370,15 @@ fn main() -> Result<()> {
             yes,
             allow_prerelease,
         } => {
-            let (dir, target) = execution_config(&config)?;
+            let dir = config
+                .mods_dir
+                .as_deref()
+                .context("set mods_dir or pass --mods-dir")?;
+            let resolved = config.resolve_target(cli_game_version.as_deref())?;
+            let target = resolved.version.as_str();
+            let allow_pre = allow_prerelease || config.allow_prerelease.allows(target)?;
             show_policy(target, config.compatibility);
+            println!("Target source: {}", resolved.source);
             let scan = safe_scan(dir)?;
             let (reference, requested) = match mod_ref.rsplit_once('@') {
                 Some((name, version)) if !name.is_empty() && !version.is_empty() => {
@@ -355,13 +390,8 @@ fn main() -> Result<()> {
             let parsed = api::ModRef::parse(reference)?;
             let client = api::Client::new()?;
             let catalog = client.catalog()?;
-            let (entry, cached) = resolve_interactive(
-                &catalog,
-                &parsed,
-                &client,
-                &config,
-                allow_prerelease || config.allow_prerelease,
-            )?;
+            let (entry, cached) =
+                resolve_interactive(&catalog, &parsed, &client, &config, Some(target), allow_pre)?;
             let id = select_id(entry, &parsed, &scan.mods)?;
             if config
                 .pinned_mods
@@ -394,7 +424,7 @@ fn main() -> Result<()> {
                 previous,
                 &detail,
                 target,
-                allow_prerelease || config.allow_prerelease,
+                allow_pre,
                 entry.ids().len() > 1,
                 requested,
                 config.compatibility,
@@ -434,8 +464,15 @@ fn main() -> Result<()> {
             allow_prerelease,
             verbose,
         } => {
-            let (dir, target) = execution_config(&config)?;
+            let dir = config
+                .mods_dir
+                .as_deref()
+                .context("set mods_dir or pass --mods-dir")?;
+            let resolved = config.resolve_target(cli_game_version.as_deref())?;
+            let target = resolved.version.as_str();
+            let allow_pre = allow_prerelease || config.allow_prerelease.allows(target)?;
             show_policy(target, config.compatibility);
+            println!("Target source: {}", resolved.source);
             let scan = safe_scan(dir)?;
             let client = api::Client::new()?;
             let catalog = client.catalog()?;
@@ -447,7 +484,8 @@ fn main() -> Result<()> {
                     &parsed,
                     &client,
                     &config,
-                    allow_prerelease || config.allow_prerelease,
+                    Some(target),
+                    allow_pre,
                 )?;
                 cached_detail = cached.and_then(|d| entry.modid.map(|id| (id, d)));
                 Some(select_id(entry, &parsed, &scan.mods)?)
@@ -459,7 +497,7 @@ fn main() -> Result<()> {
                 &catalog,
                 target,
                 &config.pinned_mods,
-                allow_prerelease || config.allow_prerelease,
+                allow_pre,
                 config.compatibility,
                 |id| {
                     if cached_detail
@@ -525,11 +563,13 @@ fn main() -> Result<()> {
                     println!("{id}");
                 }
             } else {
+                let target = config.resolve_target(cli_game_version.as_deref()).ok();
                 let id = canonical_pin(
                     mod_ref
                         .as_deref()
                         .context("supply a mod identifier or --list")?,
                     &config,
+                    target.as_ref().map(|t| t.version.as_str()),
                 )?;
                 let changed = config::set_pins(&config::Config::path()?, &id, true)?;
                 println!(
@@ -543,7 +583,12 @@ fn main() -> Result<()> {
             }
         }
         Command::Unpin { mod_ref } => {
-            let id = match canonical_pin(&mod_ref, &config) {
+            let target = config.resolve_target(cli_game_version.as_deref()).ok();
+            let id = match canonical_pin(
+                &mod_ref,
+                &config,
+                target.as_ref().map(|t| t.version.as_str()),
+            ) {
                 Ok(id) => id,
                 Err(error) if error.to_string().starts_with("mod not found on ModDB:") => {
                     println!("{mod_ref} was not pinned.");
@@ -598,21 +643,6 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn execution_config(config: &config::Config) -> Result<(&Path, &str)> {
-    let dir = config
-        .mods_dir
-        .as_deref()
-        .context("set mods_dir or pass --mods-dir")?;
-    let version = config
-        .game_version
-        .as_deref()
-        .context("set game_version or pass --game-version")?;
-    if version::is_prerelease(version).is_none() {
-        bail!("unsupported target game version {version:?}");
-    }
-    Ok((dir, version))
 }
 
 fn show_policy(target: &str, policy: compat::Policy) {
@@ -683,13 +713,67 @@ fn initialize(config: &config::Config) -> Result<()> {
     if !Path::new(&dir).is_dir() {
         bail!("mods directory does not exist or is not a directory: {dir}");
     }
-    let target = prompt(
-        "Target game version",
-        config.game_version.as_deref().unwrap_or(""),
-    )?;
-    if version::is_prerelease(&target).is_none() {
-        bail!("invalid game version: {target:?}");
+    let mut found = Vec::new();
+    for dir in detect::likely_dirs() {
+        if let Ok(detected) = detect::detect(&dir) {
+            println!(
+                "Detected {} in {} (source: {})",
+                detected.version,
+                dir.display(),
+                detected.marker.display()
+            );
+            found.push(dir);
+        }
     }
+    let default_mode = match config.game_version.as_deref() {
+        Some("auto") => "auto",
+        Some(_) => "manual",
+        None if !found.is_empty() => "auto",
+        None => "manual",
+    };
+    let mode = prompt("Game version mode (auto/manual)", default_mode)?;
+    let mut game_dir = config.game_dir.clone();
+    let target = match mode.as_str() {
+        "auto" => {
+            let suggested = game_dir.as_deref().or_else(|| {
+                if found.len() == 1 {
+                    found.first().map(PathBuf::as_path)
+                } else {
+                    None
+                }
+            });
+            let default = suggested.map_or_else(String::new, |p| p.display().to_string());
+            let path = prompt(
+                "Game installation directory (not the Mods directory)",
+                &default,
+            )?;
+            if path.is_empty() {
+                bail!("a game installation directory is required for auto mode");
+            }
+            let path = PathBuf::from(path);
+            let detected = detect::detect(&path)?;
+            println!(
+                "Detected game version {} (source: {})",
+                detected.version,
+                detected.marker.display()
+            );
+            game_dir = Some(path);
+            "auto".to_owned()
+        }
+        "manual" => {
+            let default = config
+                .game_version
+                .as_deref()
+                .filter(|s| *s != "auto")
+                .unwrap_or("");
+            let target = prompt("Target game version", default)?;
+            if version::is_prerelease(&target).is_none() {
+                bail!("invalid game version: {target:?}");
+            }
+            target
+        }
+        _ => bail!("enter auto or manual"),
+    };
     let default_policy = if exists {
         config.compatibility
     } else {
@@ -708,21 +792,35 @@ fn initialize(config: &config::Config) -> Result<()> {
         }
         _ => bail!("unknown compatibility policy: {policy}"),
     };
+    let default_prerelease = if exists {
+        config.allow_prerelease
+    } else {
+        config::Prerelease::Auto
+    };
     let prerelease = prompt(
-        "Allow prerelease mods (yes/no)",
-        if config.allow_prerelease { "yes" } else { "no" },
+        "Prerelease mod policy (auto/always/never)",
+        &default_prerelease.to_string(),
     )?;
     let prerelease = match prerelease.to_ascii_lowercase().as_str() {
-        "yes" | "y" => true,
-        "no" | "n" => false,
-        _ => bail!("enter yes or no"),
+        "auto" => config::Prerelease::Auto,
+        "always" => config::Prerelease::Always,
+        "never" => config::Prerelease::Never,
+        _ => bail!("enter auto, always, or never"),
     };
-    config::initialize_file(&path, Path::new(&dir), &target, policy, prerelease, exists)?;
+    config::initialize_file(
+        &path,
+        Path::new(&dir),
+        &target,
+        policy,
+        prerelease,
+        game_dir.as_deref(),
+        exists,
+    )?;
     println!("Configuration saved to {}", path.display());
     Ok(())
 }
 
-fn canonical_pin(reference: &str, config: &config::Config) -> Result<String> {
+fn canonical_pin(reference: &str, config: &config::Config, target: Option<&str>) -> Result<String> {
     let parsed = api::ModRef::parse(reference)?;
     let client = api::Client::new()?;
     let catalog = client.catalog()?;
@@ -730,7 +828,10 @@ fn canonical_pin(reference: &str, config: &config::Config) -> Result<String> {
         Some(dir) => local::discover(dir)?.mods,
         None => Vec::new(),
     };
-    match resolve_interactive(&catalog, &parsed, &client, config, config.allow_prerelease) {
+    let allow_pre = target
+        .and_then(|v| config.allow_prerelease.allows(v).ok())
+        .unwrap_or(false);
+    match resolve_interactive(&catalog, &parsed, &client, config, target, allow_pre) {
         Ok((entry, _)) => select_id(entry, &parsed, &installed),
         Err(error) if error.to_string().starts_with("mod not found on ModDB:") => {
             let matches: Vec<_> = installed
@@ -764,6 +865,7 @@ fn resolve_interactive<'a>(
     reference: &api::ModRef,
     client: &api::Client,
     config: &config::Config,
+    target: Option<&str>,
     allow_pre: bool,
 ) -> Result<(&'a api::CatalogMod, Option<api::Detail>)> {
     let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
@@ -771,6 +873,7 @@ fn resolve_interactive<'a>(
         catalog,
         reference,
         config,
+        target,
         allow_pre,
         interactive,
         &mut io::stdin().lock(),
@@ -784,6 +887,7 @@ fn resolve_prompt<'a, R: BufRead, W: Write, F: FnMut(u64) -> Result<api::Detail>
     catalog: &'a [api::CatalogMod],
     reference: &api::ModRef,
     config: &config::Config,
+    target: Option<&str>,
     allow_pre: bool,
     interactive: bool,
     input: &mut R,
@@ -849,7 +953,7 @@ fn resolve_prompt<'a, R: BufRead, W: Write, F: FnMut(u64) -> Result<api::Detail>
             output,
             "     latest published: {published} | last release: {date}"
         )?;
-        match (&data, config.game_version.as_deref()) {
+        match (&data, target) {
             (Some(data), Some(target)) => {
                 let ids = match select_id(entry, reference, &[]) {
                     Ok(id) => vec![id],
@@ -1064,7 +1168,7 @@ mod tests {
         };
         let mut input = io::Cursor::new(b"invalid\n4\n2\n");
         let mut output = Vec::new();
-        let (entry, cached) = resolve_prompt(&catalog, &reference, &config, false, true, &mut input, &mut output, |id| {
+        let (entry, cached) = resolve_prompt(&catalog, &reference, &config, Some("1.22.8"), false, true, &mut input, &mut output, |id| {
             if id == 99 { bail!("offline") }
             Ok(serde_json::from_str(r#"{"releases":[{"modversion":"4.5.3","tags":["1.22.7","1.23.0-pre.5"],"modidstr":"hudclockpatch","created":"2026-01-01"}]}"#).unwrap())
         }).unwrap();
@@ -1088,6 +1192,7 @@ mod tests {
             &catalog,
             &reference,
             &config,
+            None,
             false,
             true,
             &mut io::Cursor::new(b"q\n"),
@@ -1105,6 +1210,7 @@ mod tests {
                 &catalog,
                 &reference,
                 &config,
+                None,
                 false,
                 false,
                 &mut io::Cursor::new(b"1\n"),

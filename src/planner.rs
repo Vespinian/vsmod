@@ -463,6 +463,22 @@ mod tests {
     }
 
     #[test]
+    fn auto_prerelease_still_requires_game_compatibility() {
+        let d = detail(
+            r#"{"releases":[
+          {"modversion":"2.0.0-rc.1","modidstr":"x","tags":["1.23.0-rc.1"]},
+          {"modversion":"3.0.0-rc.1","modidstr":"x","tags":["1.23.0-rc.2"]}
+        ]}"#,
+        );
+        let target = "1.23.0-rc.1";
+        let allow = crate::config::Prerelease::Auto.allows(target).unwrap();
+        let plan = select_install("x", None, &d, target, allow, false, None, Policy::Strict);
+        assert_eq!(selected(&plan), Some("2.0.0-rc.1"));
+        let disabled = select_install("x", None, &d, target, false, false, None, Policy::Strict);
+        assert_eq!(disabled.status, Status::PrereleaseSkipped);
+    }
+
+    #[test]
     fn fresh_install_and_explicit_version_use_update_policy() {
         let d = detail(
             r#"{"releases":[

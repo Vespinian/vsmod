@@ -1,7 +1,7 @@
 use crate::compat::Policy;
 use anyhow::{Context, Result};
 use directories::BaseDirs;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     fs,
     io::Write,
@@ -13,12 +13,99 @@ use std::{
 pub struct Config {
     pub mods_dir: Option<PathBuf>,
     pub game_version: Option<String>,
+    pub game_dir: Option<PathBuf>,
     pub pinned_mods: Vec<String>,
-    pub allow_prerelease: bool,
+    pub allow_prerelease: Prerelease,
     pub compatibility: Policy,
 }
 
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Prerelease {
+    Auto,
+    Always,
+    #[default]
+    Never,
+}
+
+impl<'de> Deserialize<'de> for Prerelease {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Input {
+            Bool(bool),
+            Text(String),
+        }
+        match Input::deserialize(d)? {
+            Input::Bool(true) => Ok(Self::Always),
+            Input::Bool(false) => Ok(Self::Never),
+            Input::Text(s) => match s.as_str() {
+                "auto" => Ok(Self::Auto),
+                "always" => Ok(Self::Always),
+                "never" => Ok(Self::Never),
+                _ => Err(serde::de::Error::custom(
+                    "expected auto, always, never, true, or false",
+                )),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for Prerelease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        })
+    }
+}
+
+impl Prerelease {
+    pub fn allows(self, target: &str) -> Result<bool> {
+        let pre = crate::version::is_prerelease(target)
+            .with_context(|| format!("unsupported target game version {target:?}"))?;
+        Ok(match self {
+            Self::Auto => pre,
+            Self::Always => true,
+            Self::Never => false,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub version: String,
+    pub source: String,
+}
+
 impl Config {
+    pub fn resolve_target(&self, cli_version: Option<&str>) -> Result<Target> {
+        let (version, source) = if let Some(version) = cli_version {
+            (version.to_owned(), "CLI override".to_owned())
+        } else if let Some(version) = self.game_version.as_deref() {
+            if version == "auto" {
+                let dir = self.game_dir.as_deref().context("game_version is auto but game_dir is not configured; run vsmod init or set game_dir")?;
+                let detected = crate::detect::detect(dir)
+                    .context("automatic game version detection failed")?;
+                (
+                    detected.version,
+                    format!("automatic: asset marker {}", detected.marker.display()),
+                )
+            } else {
+                (version.to_owned(), "configuration".to_owned())
+            }
+        } else {
+            anyhow::bail!(
+                "target game version is not configured; set game_version or pass --game-version"
+            );
+        };
+        anyhow::ensure!(
+            crate::version::is_prerelease(&version).is_some(),
+            "unsupported target game version {version:?}"
+        );
+        Ok(Target { version, source })
+    }
     pub fn path() -> Result<PathBuf> {
         let base = BaseDirs::new().context("cannot determine XDG configuration directory")?;
         Ok(base.config_dir().join("vsmod/config.toml"))
@@ -147,7 +234,8 @@ pub fn initialize_file(
     mods_dir: &Path,
     target: &str,
     policy: Policy,
-    prerelease: bool,
+    prerelease: Prerelease,
+    game_dir: Option<&Path>,
     expected_existing: bool,
 ) -> Result<()> {
     anyhow::ensure!(
@@ -156,13 +244,16 @@ pub fn initialize_file(
         mods_dir.display()
     );
     anyhow::ensure!(
-        crate::version::is_prerelease(target).is_some(),
+        target == "auto" || crate::version::is_prerelease(target).is_some(),
         "invalid game version: {target:?}"
     );
     let dir = mods_dir
         .to_str()
         .context("mods directory is not valid UTF-8")?
         .to_owned();
+    if target == "auto" {
+        crate::detect::detect(game_dir.context("automatic mode requires a game directory")?)?;
+    }
     modify_expected(path, Some(expected_existing), |table| {
         table.insert("mods_dir".into(), toml::Value::String(dir));
         table.insert(
@@ -173,7 +264,21 @@ pub fn initialize_file(
             "compatibility".into(),
             toml::Value::String(policy.to_string()),
         );
-        table.insert("allow_prerelease".into(), toml::Value::Boolean(prerelease));
+        table.insert(
+            "allow_prerelease".into(),
+            toml::Value::String(prerelease.to_string()),
+        );
+        if let Some(game_dir) = game_dir {
+            table.insert(
+                "game_dir".into(),
+                toml::Value::String(
+                    game_dir
+                        .to_str()
+                        .context("game directory is not valid UTF-8")?
+                        .to_owned(),
+                ),
+            );
+        }
         Ok(())
     })
 }
@@ -185,7 +290,7 @@ mod tests {
     #[test]
     fn precedence_and_defaults() {
         let config: Config = toml::from_str("mods_dir = '/old'\ngame_version = '1.0'").unwrap();
-        assert!(!config.allow_prerelease);
+        assert_eq!(config.allow_prerelease, Prerelease::Never);
         let config = config.with_overrides(Some("/new".into()), None);
         assert_eq!(config.mods_dir.unwrap(), PathBuf::from("/new"));
         assert_eq!(config.game_version.as_deref(), Some("1.0"));
@@ -216,18 +321,106 @@ mod tests {
     fn initialization_validates_and_never_silently_overwrites() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("config.toml");
-        assert!(initialize_file(&path, temp.path(), "bad", Policy::Patch, false, false).is_err());
+        assert!(
+            initialize_file(
+                &path,
+                temp.path(),
+                "bad",
+                Policy::Patch,
+                Prerelease::Auto,
+                None,
+                false
+            )
+            .is_err()
+        );
         assert!(!path.exists());
-        initialize_file(&path, temp.path(), "1.22.8", Policy::Patch, false, false).unwrap();
+        initialize_file(
+            &path,
+            temp.path(),
+            "1.22.8",
+            Policy::Patch,
+            Prerelease::Auto,
+            None,
+            false,
+        )
+        .unwrap();
         let first = fs::read_to_string(&path).unwrap();
         assert!(first.contains("compatibility = \"patch\""));
+        assert!(first.contains("allow_prerelease = \"auto\""));
         assert!(
-            initialize_file(&path, temp.path(), "1.22.8", Policy::Strict, false, false).is_err()
+            initialize_file(
+                &path,
+                temp.path(),
+                "1.22.8",
+                Policy::Strict,
+                Prerelease::Never,
+                None,
+                false
+            )
+            .is_err()
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), first);
         set_pins(&path, "local", true).unwrap();
-        initialize_file(&path, temp.path(), "1.22.7", Policy::Strict, true, true).unwrap();
+        initialize_file(
+            &path,
+            temp.path(),
+            "1.22.7",
+            Policy::Strict,
+            Prerelease::Always,
+            None,
+            true,
+        )
+        .unwrap();
         assert!(fs::read_to_string(&path).unwrap().contains("local"));
+    }
+
+    #[test]
+    fn prerelease_modes_and_legacy_booleans() {
+        for (value, mode) in [
+            ("true", Prerelease::Always),
+            ("false", Prerelease::Never),
+            ("\"auto\"", Prerelease::Auto),
+            ("\"always\"", Prerelease::Always),
+            ("\"never\"", Prerelease::Never),
+        ] {
+            let c: Config = toml::from_str(&format!("allow_prerelease = {value}")).unwrap();
+            assert_eq!(c.allow_prerelease, mode);
+        }
+        assert!(!Prerelease::Auto.allows("1.22.8").unwrap());
+        assert!(Prerelease::Auto.allows("1.23.0-pre.5").unwrap());
+        assert!(Prerelease::Auto.allows("1.23.0-rc.1").unwrap());
+        assert!(Prerelease::Always.allows("1.22.8").unwrap());
+        assert!(!Prerelease::Never.allows("1.23.0-rc.1").unwrap());
+    }
+
+    #[test]
+    fn target_precedence_and_detection_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Config {
+            game_version: Some("auto".into()),
+            game_dir: Some(dir.path().into()),
+            allow_prerelease: Prerelease::Auto,
+            ..Default::default()
+        };
+        assert!(c.resolve_target(None).is_err());
+        assert_eq!(
+            c.resolve_target(Some("1.23.0-rc.1")).unwrap().version,
+            "1.23.0-rc.1"
+        );
+        let override_target = c.resolve_target(Some("1.23.0-rc.1")).unwrap();
+        assert!(c.allow_prerelease.allows(&override_target.version).unwrap());
+        std::fs::create_dir(dir.path().join("assets")).unwrap();
+        std::fs::write(dir.path().join("VintagestoryAPI.dll"), b"fixture").unwrap();
+        std::fs::write(dir.path().join("assets/version-1.22.8.txt"), b"").unwrap();
+        let detected = c.resolve_target(None).unwrap();
+        assert_eq!(detected.version, "1.22.8");
+        assert!(!c.allow_prerelease.allows(&detected.version).unwrap());
+        let fixed = Config {
+            game_version: Some("1.20.0".into()),
+            game_dir: Some(dir.path().into()),
+            ..Default::default()
+        };
+        assert_eq!(fixed.resolve_target(None).unwrap().version, "1.20.0");
     }
 
     #[test]

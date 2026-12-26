@@ -67,3 +67,60 @@ fn completions_and_cli_policy_override() {
     assert!(pins.status.success());
     assert!(String::from_utf8_lossy(&pins.stdout).contains("No pinned mods"));
 }
+
+#[test]
+fn auto_target_show_override_and_optional_commands() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config/vsmod");
+    let game = temp.path().join("game");
+    let mods = temp.path().join("Mods");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(game.join("assets")).unwrap();
+    fs::create_dir(&mods).unwrap();
+    fs::write(game.join("VintagestoryAPI.dll"), b"fixture").unwrap();
+    fs::write(game.join("assets/version-1.23.0-rc.2.txt"), b"").unwrap();
+    fs::write(
+        config.join("config.toml"),
+        format!(
+            "game_version = 'auto'\ngame_dir = '{}'\nmods_dir = '{}'\nallow_prerelease = 'auto'\n",
+            game.display(),
+            mods.display()
+        ),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_vsmod"))
+            .env("XDG_CONFIG_HOME", temp.path().join("config"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let detected = run(&["config", "show"]);
+    let text = String::from_utf8(detected.stdout).unwrap();
+    assert!(detected.status.success());
+    assert!(text.contains("1.23.0-rc.2") && text.contains("asset marker"));
+    assert!(
+        text.contains("Configured prerelease policy: auto")
+            && text.contains("Effective prerelease policy: always")
+    );
+    let override_result = run(&["--game-version", "1.22.8", "config", "show"]);
+    let text = String::from_utf8(override_result.stdout).unwrap();
+    assert!(text.contains("Effective game version: 1.22.8 (CLI override)"));
+    assert!(text.contains("Effective prerelease policy: never"));
+    fs::remove_file(game.join("assets/version-1.23.0-rc.2.txt")).unwrap();
+    let show = run(&["config", "show"]);
+    assert!(show.status.success());
+    assert!(
+        String::from_utf8(show.stdout)
+            .unwrap()
+            .contains("Effective game version: unavailable")
+    );
+    assert!(run(&["list"]).status.success());
+    let check = run(&["check"]);
+    assert!(!check.status.success());
+    assert!(
+        String::from_utf8(check.stderr)
+            .unwrap()
+            .contains("automatic game version detection failed")
+    );
+}
