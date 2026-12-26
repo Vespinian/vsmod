@@ -1,0 +1,458 @@
+use crate::{
+    api::{CatalogMod, Detail, Release},
+    local::LocalMod,
+    version,
+};
+use std::{cmp::Ordering, collections::HashMap};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Status {
+    UpdateAvailable,
+    UpToDate,
+    Pinned,
+    PrereleaseSkipped,
+    NoCompatibleRelease,
+    NotFound,
+    Ambiguous,
+    UnknownOrdering,
+    Error,
+}
+
+impl Status {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::UpdateAvailable => "Update available",
+            Self::UpToDate => "Up to date",
+            Self::Pinned => "Pinned",
+            Self::PrereleaseSkipped => "Prerelease skipped",
+            Self::NoCompatibleRelease => "No compatible release",
+            Self::NotFound => "Not found on ModDB",
+            Self::Ambiguous => "Ambiguous identification",
+            Self::UnknownOrdering => "Unable to determine version ordering",
+            Self::Error => "API or metadata error",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Plan {
+    pub name: String,
+    pub installed: Option<String>,
+    pub selected: Option<Release>,
+    pub status: Status,
+    pub diagnostics: Vec<String>,
+}
+
+fn empty_plan(local: &LocalMod, status: Status) -> Plan {
+    Plan {
+        name: local
+            .metadata
+            .name
+            .clone()
+            .or_else(|| local.metadata.modid.clone())
+            .unwrap_or_else(|| local.path.display().to_string()),
+        installed: local.metadata.version.clone(),
+        selected: None,
+        status,
+        diagnostics: Vec::new(),
+    }
+}
+
+/// The caller supplies a single shared catalog and independently fetched details.
+pub fn plan<F>(
+    mods: &[LocalMod],
+    catalog: &[CatalogMod],
+    target: &str,
+    pinned: &[String],
+    allow_pre: bool,
+    mut detail: F,
+) -> Vec<Plan>
+where
+    F: FnMut(u64) -> Result<Detail, String>,
+{
+    let mut details = HashMap::new();
+    let mut plans = Vec::new();
+    for local in mods {
+        let Some(id) = local
+            .metadata
+            .modid
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            let mut p = empty_plan(local, Status::Error);
+            p.diagnostics
+                .push("installed metadata has no mod ID".into());
+            plans.push(p);
+            continue;
+        };
+        if pinned.iter().any(|p| p.eq_ignore_ascii_case(id)) {
+            plans.push(empty_plan(local, Status::Pinned));
+            continue;
+        }
+        if mods
+            .iter()
+            .filter(|m| {
+                m.metadata
+                    .modid
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(id))
+            })
+            .count()
+            > 1
+        {
+            let mut p = empty_plan(local, Status::Ambiguous);
+            p.diagnostics
+                .push("multiple installed mods have this ID".into());
+            plans.push(p);
+            continue;
+        }
+        let matches: Vec<_> = catalog
+            .iter()
+            .filter(|m| m.ids().iter().any(|s| s.eq_ignore_ascii_case(id)))
+            .collect();
+        let entry = match matches.as_slice() {
+            [] => {
+                plans.push(empty_plan(local, Status::NotFound));
+                continue;
+            }
+            [entry] => *entry,
+            _ => {
+                plans.push(empty_plan(local, Status::Ambiguous));
+                continue;
+            }
+        };
+        let Some(dbid) = entry.modid else {
+            let mut p = empty_plan(local, Status::Error);
+            p.diagnostics
+                .push("catalog entry has no numeric ModDB ID".into());
+            plans.push(p);
+            continue;
+        };
+        let result = details.entry(dbid).or_insert_with(|| detail(dbid));
+        match result {
+            Ok(data) => plans.push(select(
+                local,
+                data,
+                target,
+                allow_pre,
+                entry.ids().len() > 1,
+            )),
+            Err(e) => {
+                let mut p = empty_plan(local, Status::Error);
+                p.diagnostics.push(e.clone());
+                plans.push(p);
+            }
+        }
+    }
+    add_dependency_diagnostics(mods, target, &mut plans);
+    plans
+}
+
+fn select(
+    local: &LocalMod,
+    detail: &Detail,
+    target: &str,
+    allow_pre: bool,
+    multiple_ids: bool,
+) -> Plan {
+    let mut p = empty_plan(local, Status::NoCompatibleRelease);
+    let Some(installed) = p.installed.as_deref() else {
+        p.status = Status::UnknownOrdering;
+        p.diagnostics.push("installed version is missing".into());
+        return p;
+    };
+    if version::compare(installed, installed).is_none() {
+        p.status = Status::UnknownOrdering;
+        p.diagnostics
+            .push(format!("unsupported installed version: {installed}"));
+        return p;
+    }
+    let Some(releases) = &detail.releases else {
+        p.status = Status::Error;
+        p.diagnostics.push("release metadata is missing".into());
+        return p;
+    };
+    let mut stable: Option<&Release> = None;
+    let mut skipped: Option<&Release> = None;
+    let mut compatible = false;
+    let mut uncertain = false;
+    for release in releases {
+        let Some(tags) = &release.tags else {
+            uncertain = true;
+            continue;
+        };
+        if tags.is_empty() {
+            uncertain = true;
+            continue;
+        }
+        if !tags.iter().any(|tag| tag == target) {
+            if tags.iter().any(|tag| version::is_prerelease(tag).is_none()) {
+                uncertain = true;
+            }
+            continue;
+        }
+        if multiple_ids && release.modidstr.as_deref().is_none_or(str::is_empty) {
+            uncertain = true;
+            continue;
+        }
+        // A ModDB page can contain releases for multiple internal mod IDs.
+        if let (Some(release_id), Some(local_id)) = (&release.modidstr, &local.metadata.modid)
+            && !release_id.eq_ignore_ascii_case(local_id)
+        {
+            continue;
+        }
+        compatible = true;
+        let Some(v) = release.modversion.as_deref() else {
+            uncertain = true;
+            continue;
+        };
+        let Some(pre) = version::is_prerelease(v) else {
+            uncertain = true;
+            continue;
+        };
+        let Some(order) = version::compare(v, installed) else {
+            uncertain = true;
+            continue;
+        };
+        if order != Ordering::Greater {
+            continue;
+        }
+        let slot = if pre && !allow_pre {
+            &mut skipped
+        } else {
+            &mut stable
+        };
+        if slot.as_ref().is_none_or(|old| {
+            version::compare(v, old.modversion.as_deref().unwrap_or(""))
+                .is_some_and(|o| o == Ordering::Greater)
+        }) {
+            *slot = Some(release);
+        }
+    }
+    if uncertain {
+        p.status = Status::UnknownOrdering;
+        p.diagnostics.push(
+            "some release metadata is missing or cannot be ordered; no update selected".into(),
+        );
+    } else if let Some(release) = stable {
+        p.status = Status::UpdateAvailable;
+        p.selected = Some(release.clone());
+        p.diagnostics.push(
+            "candidate dependencies cannot be verified without inspecting its archive".into(),
+        );
+    } else if let Some(release) = skipped {
+        p.status = Status::PrereleaseSkipped;
+        p.selected = Some(release.clone());
+    } else if compatible {
+        p.status = Status::UpToDate;
+    }
+    p
+}
+
+fn add_dependency_diagnostics(mods: &[LocalMod], target: &str, plans: &mut [Plan]) {
+    for (local, plan) in mods.iter().zip(plans) {
+        let Some(deps) = &local.metadata.dependencies else {
+            continue;
+        };
+        for (id, required) in deps {
+            let actual = if id.eq_ignore_ascii_case("game") {
+                Some(target)
+            } else if ["survival", "creative", "essentials"]
+                .iter()
+                .any(|builtin| id.eq_ignore_ascii_case(builtin))
+            {
+                // Built-in mods are provided by the game but their independent versions are not known.
+                plan.diagnostics
+                    .push(format!("dependency {id}: built-in version not verified"));
+                continue;
+            } else {
+                let found: Vec<_> = mods
+                    .iter()
+                    .filter(|m| {
+                        m.metadata
+                            .modid
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(id))
+                    })
+                    .collect();
+                match found.as_slice() {
+                    [] => {
+                        plan.diagnostics
+                            .push(format!("missing dependency: {id} {required}"));
+                        continue;
+                    }
+                    [m] => m.metadata.version.as_deref(),
+                    _ => {
+                        plan.diagnostics
+                            .push(format!("dependency {id}: multiple installed copies"));
+                        continue;
+                    }
+                }
+            };
+            if required.is_empty() {
+                continue;
+            }
+            match actual.and_then(|a| version::compare(a, required)) {
+                Some(Ordering::Less) => plan.diagnostics.push(format!(
+                    "potentially incompatible dependency: {id} requires at least {required}"
+                )),
+                Some(_) => {}
+                None => plan.diagnostics.push(format!(
+                    "dependency {id}: cannot compare version with {required}"
+                )),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local::Metadata;
+    use std::path::PathBuf;
+
+    fn local(id: &str, v: &str) -> LocalMod {
+        LocalMod {
+            metadata: Metadata {
+                modid: Some(id.into()),
+                name: Some(id.into()),
+                version: Some(v.into()),
+                dependencies: None,
+            },
+            path: PathBuf::from(id),
+        }
+    }
+
+    fn detail(json: &str) -> Detail {
+        serde_json::from_str(json).unwrap()
+    }
+
+    fn catalog(json: &str) -> Vec<CatalogMod> {
+        serde_json::from_str(json).unwrap()
+    }
+
+    fn selected(p: &Plan) -> Option<&str> {
+        p.selected.as_ref().and_then(|r| r.modversion.as_deref())
+    }
+
+    #[test]
+    fn river_atlas_exact_tag_and_multiple_tags() {
+        let local = local("riveratlas", "1.22.702");
+        let d = detail(
+            r#"{"releases":[
+            {"modversion":"1.22.802","modidstr":"riveratlas","tags":["1.22.7","1.22.8"]},
+            {"modversion":"1.23.0-pre.502","modidstr":"riveratlas","tags":["1.23.0-pre.5"]},
+            {"modversion":"1.22.702","modidstr":"riveratlas","tags":["1.22.7"]}]}"#,
+        );
+        let p = select(&local, &d, "1.22.8", false, false);
+        assert_eq!(p.status, Status::UpdateAvailable);
+        assert_eq!(selected(&p), Some("1.22.802"));
+        assert_eq!(
+            select(&local, &d, "1.21.0", false, false).status,
+            Status::NoCompatibleRelease
+        );
+    }
+
+    #[test]
+    fn prereleases_downgrades_and_malformed() {
+        let m = local("x", "1.14.3");
+        let d = detail(
+            r#"{"releases":[{"modversion":"2.0.0-rc.2","tags":["1.22.8"]},{"modversion":"1.10.0","tags":["1.22.8"]}]}"#,
+        );
+        let p = select(&m, &d, "1.22.8", false, false);
+        assert_eq!(p.status, Status::PrereleaseSkipped);
+        assert_eq!(selected(&p), Some("2.0.0-rc.2"));
+        assert_eq!(
+            select(&m, &d, "1.22.8", true, false).status,
+            Status::UpdateAvailable
+        );
+        let old = detail(r#"{"releases":[{"modversion":"1.0.0","tags":["1.22.8"]}]}"#);
+        let p = select(&m, &old, "1.22.8", false, false);
+        assert_eq!(p.status, Status::UpToDate);
+        assert!(p.selected.is_none());
+        let invalid = detail(r#"{"releases":[{"modversion":"latest","tags":["1.22.8"]}]}"#);
+        assert_eq!(
+            select(&m, &invalid, "1.22.8", false, false).status,
+            Status::UnknownOrdering
+        );
+        let missing = detail(r#"{"releases":[{"modversion":"2.0","tags":null}]}"#);
+        assert_eq!(
+            select(&m, &missing, "1.22.8", false, false).status,
+            Status::UnknownOrdering
+        );
+    }
+
+    #[test]
+    fn plan_pins_unpublished_ambiguous_and_partial_errors() {
+        let mods = vec![
+            local("pinned", "1.0"),
+            local("unpublished", "1.0"),
+            local("ambiguous", "1.0"),
+            local("failure", "1.0"),
+            local("ok", "1.0"),
+        ];
+        let catalog = catalog(
+            r#"[
+            {"modid":1,"modidstrs":["ambiguous"]},{"modid":2,"modidstrs":["ambiguous"]},
+            {"modid":3,"modidstrs":["failure"]},{"modid":4,"modidstrs":["ok"]}
+        ]"#,
+        );
+        let plans = plan(&mods, &catalog, "1.22.8", &["PINNED".into()], false, |id| {
+            if id == 3 {
+                Err("network failure".into())
+            } else {
+                Ok(detail(
+                    r#"{"releases":[{"modversion":"2.0","tags":["1.22.8"]}]}"#,
+                ))
+            }
+        });
+        assert_eq!(
+            plans.iter().map(|p| &p.status).collect::<Vec<_>>(),
+            vec![
+                &Status::Pinned,
+                &Status::NotFound,
+                &Status::Ambiguous,
+                &Status::Error,
+                &Status::UpdateAvailable
+            ]
+        );
+    }
+
+    #[test]
+    fn dependencies_and_unknown_identity() {
+        let mut m = local("x", "1.0");
+        m.metadata.dependencies = Some(
+            [
+                ("missing".into(), "1.0".into()),
+                ("game".into(), "1.23.0".into()),
+                ("other".into(), "2.0".into()),
+            ]
+            .into(),
+        );
+        let mods = vec![m, local("other", "1.0")];
+        let plans = plan(&mods, &[], "1.22.8", &[], false, |_| unreachable!());
+        assert!(
+            plans[0]
+                .diagnostics
+                .iter()
+                .any(|s| s.contains("missing dependency"))
+        );
+        assert!(
+            plans[0]
+                .diagnostics
+                .iter()
+                .any(|s| s.contains("game requires"))
+        );
+        assert!(
+            plans[0]
+                .diagnostics
+                .iter()
+                .any(|s| s.contains("other requires"))
+        );
+        let d = detail(r#"{"releases":[{"modversion":"2.0","tags":["1.22.8"]}]}"#);
+        assert_eq!(
+            select(&mods[0], &d, "1.22.8", false, true).status,
+            Status::UnknownOrdering
+        );
+    }
+}

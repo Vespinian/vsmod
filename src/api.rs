@@ -24,7 +24,7 @@ struct DetailData {
     entry: Option<Detail>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CatalogMod {
     pub modid: Option<u64>,
     pub name: Option<String>,
@@ -72,11 +72,12 @@ pub struct Detail {
     pub releases: Option<Vec<Release>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Release {
     pub releaseid: Option<u64>,
     pub modversion: Option<String>,
     pub tags: Option<Vec<String>>,
+    pub modidstr: Option<String>,
 }
 
 #[derive(Debug)]

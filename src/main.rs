@@ -1,6 +1,8 @@
 mod api;
 mod config;
 mod local;
+mod planner;
+mod version;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -22,15 +24,23 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// List locally installed mods
-    List,
+    List {
+        /// Show source paths
+        #[arg(short, long)]
+        verbose: bool,
+    },
     /// Search ModDB
     Search { query: String },
     /// Show details for a ModDB identifier or URL
     Info { mod_ref: String },
     /// Not yet implemented
     Install { mod_ref: String },
-    /// Not yet implemented
-    Check,
+    /// Plan updates without modifying files
+    Check {
+        /// Include prerelease mod versions
+        #[arg(long)]
+        allow_prerelease: bool,
+    },
     /// Not yet implemented
     Update,
     /// Not yet implemented
@@ -45,7 +55,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = config::Config::load()?.with_overrides(cli.mods_dir, cli.game_version);
     match cli.command {
-        Command::List => {
+        Command::List { verbose } => {
             let dir = config.mods_dir.context(
                 "mods directory is not configured; set mods_dir in the config or pass --mods-dir",
             )?;
@@ -69,7 +79,10 @@ fn main() -> Result<()> {
                 } else {
                     ""
                 };
-                println!("{name} ({id}) {version}{pinned}\n  {}", m.path.display());
+                println!("{name} ({id}) {version}{pinned}");
+                if verbose {
+                    println!("  {}", m.path.display());
+                }
                 if let Some(deps) = m.metadata.dependencies {
                     for (id, version) in deps {
                         println!("  depends: {id} {version}");
@@ -81,7 +94,19 @@ fn main() -> Result<()> {
             let client = api::Client::new()?;
             let mods = client.catalog()?;
             let query = query.to_lowercase();
-            for m in mods.iter().filter(|m| m.matches_search(&query)) {
+            let mut matches: Vec<_> = mods.iter().filter(|m| m.matches_search(&query)).collect();
+            matches.sort_by_key(|m| {
+                let exact = m
+                    .name
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&query))
+                    || m.urlalias
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&query))
+                    || m.ids().iter().any(|s| s.eq_ignore_ascii_case(&query));
+                (!exact, m.name.as_deref().unwrap_or("").to_lowercase())
+            });
+            for m in matches {
                 println!(
                     "{} | IDs: {} | alias: {} | ModDB #{}",
                     m.name.as_deref().unwrap_or("unnamed"),
@@ -129,6 +154,88 @@ fn main() -> Result<()> {
                         .map_or_else(|| "unknown".into(), |n| n.to_string())
                 );
             }
+        }
+        Command::Check { allow_prerelease } => {
+            let dir = config.mods_dir.as_deref().context(
+                "mods directory is not configured; set mods_dir in the config or pass --mods-dir",
+            )?;
+            let target = config.game_version.as_deref().context(
+                "target game version is not configured; set game_version in the config or pass --game-version",
+            )?;
+            if target.trim().is_empty() {
+                bail!("target game version cannot be empty");
+            }
+            if version::is_prerelease(target).is_none() {
+                bail!(
+                    "unsupported target game version {target:?}; use a numeric version such as 1.22.8"
+                );
+            }
+            let scan = local::discover(dir)?;
+            for warning in &scan.warnings {
+                eprintln!("warning: {warning}");
+            }
+            let client = api::Client::new()?;
+            let catalog = client
+                .catalog()
+                .context("cannot check mods without the ModDB catalog")?;
+            let plans = planner::plan(
+                &scan.mods,
+                &catalog,
+                target,
+                &config.pinned_mods,
+                allow_prerelease || config.allow_prerelease,
+                |id| client.detail(id).map_err(|e| format!("{e:#}")),
+            );
+            println!("Target game version: {target}\n");
+            let name_width = plans
+                .iter()
+                .map(|p| p.name.chars().count())
+                .max()
+                .unwrap_or(3)
+                .max(3);
+            let installed_width = plans
+                .iter()
+                .map(|p| p.installed.as_deref().unwrap_or("-").chars().count())
+                .max()
+                .unwrap_or(9)
+                .max(9);
+            let available_width = plans
+                .iter()
+                .map(|p| {
+                    p.selected
+                        .as_ref()
+                        .and_then(|r| r.modversion.as_deref())
+                        .unwrap_or("-")
+                        .chars()
+                        .count()
+                })
+                .max()
+                .unwrap_or(9)
+                .max(9);
+            println!(
+                "{:<name_width$}  {:<installed_width$}  {:<available_width$}  STATUS",
+                "MOD", "INSTALLED", "AVAILABLE"
+            );
+            for p in &plans {
+                println!(
+                    "{:<name_width$}  {:<installed_width$}  {:<available_width$}  {}",
+                    p.name,
+                    p.installed.as_deref().unwrap_or("-"),
+                    p.selected
+                        .as_ref()
+                        .and_then(|r| r.modversion.as_deref())
+                        .unwrap_or("-"),
+                    p.status.label()
+                );
+                for diagnostic in &p.diagnostics {
+                    println!("  ! {diagnostic}");
+                }
+            }
+            let updates = plans
+                .iter()
+                .filter(|p| p.status == planner::Status::UpdateAvailable)
+                .count();
+            println!("\n{updates} updates available.\nNo files modified.");
         }
         _ => bail!("this command is not implemented yet; no changes were made"),
     }

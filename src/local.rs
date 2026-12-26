@@ -91,7 +91,17 @@ pub fn discover(dir: &Path) -> Result<Scan> {
             Err(e) => scan.warnings.push(format!("{}: {e:#}", path.display())),
         }
     }
-    scan.mods.sort_by(|a, b| a.path.cmp(&b.path));
+    scan.mods.sort_by(|a, b| {
+        let name = |m: &LocalMod| {
+            m.metadata
+                .name
+                .as_deref()
+                .or(m.metadata.modid.as_deref())
+                .unwrap_or("")
+                .to_lowercase()
+        };
+        name(a).cmp(&name(b)).then_with(|| a.path.cmp(&b.path))
+    });
     Ok(scan)
 }
 
