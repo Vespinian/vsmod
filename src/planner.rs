@@ -1,7 +1,7 @@
 use crate::{
     api::{CatalogMod, Detail, Release},
     compat::{self, Policy},
-    local::LocalMod,
+    local::{LocalMod, Source},
     version,
 };
 use std::{cmp::Ordering, collections::HashMap};
@@ -11,6 +11,7 @@ pub enum Status {
     UpdateAvailable,
     UpToDate,
     Pinned,
+    LocalSkipped,
     PrereleaseSkipped,
     NoCompatibleRelease,
     NotFound,
@@ -25,6 +26,7 @@ impl Status {
             Self::UpdateAvailable => "Update available",
             Self::UpToDate => "Up to date",
             Self::Pinned => "Pinned",
+            Self::LocalSkipped => "Local mod (skipped)",
             Self::PrereleaseSkipped => "Prerelease skipped",
             Self::NoCompatibleRelease => "No exact compatibility match",
             Self::NotFound => "Not found on ModDB",
@@ -89,6 +91,38 @@ where
     let mut details = HashMap::new();
     let mut plans = Vec::new();
     for local in mods {
+        if local.source == Source::Directory {
+            let mut p = empty_plan(local, Status::LocalSkipped);
+            if let Some(id) = local
+                .metadata
+                .modid
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())
+            {
+                if mods
+                    .iter()
+                    .filter(|m| {
+                        m.metadata
+                            .modid
+                            .as_deref()
+                            .is_some_and(|other| other.eq_ignore_ascii_case(id))
+                    })
+                    .count()
+                    > 1
+                {
+                    p.diagnostics
+                        .push("multiple installed mods have this ID".into());
+                }
+                if pinned.iter().any(|pin| pin.eq_ignore_ascii_case(id)) {
+                    p.diagnostics.push("local mod is pinned".into());
+                }
+            } else {
+                p.diagnostics
+                    .push("installed metadata has no mod ID".into());
+            }
+            plans.push(p);
+            continue;
+        }
         let Some(id) = local
             .metadata
             .modid
@@ -101,10 +135,6 @@ where
             plans.push(p);
             continue;
         };
-        if pinned.iter().any(|p| p.eq_ignore_ascii_case(id)) {
-            plans.push(empty_plan(local, Status::Pinned));
-            continue;
-        }
         if mods
             .iter()
             .filter(|m| {
@@ -120,6 +150,10 @@ where
             p.diagnostics
                 .push("multiple installed mods have this ID".into());
             plans.push(p);
+            continue;
+        }
+        if pinned.iter().any(|p| p.eq_ignore_ascii_case(id)) {
+            plans.push(empty_plan(local, Status::Pinned));
             continue;
         }
         let mut matches: Vec<_> = catalog
@@ -288,6 +322,7 @@ pub fn select_install(
             dependencies: None,
         },
         path: std::path::PathBuf::new(),
+        source: Source::Archive,
     };
     if let Some(local) = installed
         && local.metadata.version.is_none()
@@ -373,6 +408,7 @@ mod tests {
                 dependencies: None,
             },
             path: PathBuf::from(id),
+            source: Source::Archive,
         }
     }
 
@@ -652,5 +688,70 @@ mod tests {
             select(&mods[0], &d, "1.22.8", false, true, None, Policy::Strict).status,
             Status::UnknownOrdering
         );
+    }
+
+    #[test]
+    fn unpacked_mods_are_skipped_without_details_and_still_satisfy_dependencies() {
+        let mut dev = local("devlib", "1.2");
+        dev.source = Source::Directory;
+        let mut published = local("published", "1.0");
+        published.metadata.dependencies = Some([("devlib".into(), "1.0".into())].into());
+        let unpublished_zip = local("unpublished", "1.0");
+        let catalog = catalog(
+            r#"[
+          {"modid":1,"modidstrs":["devlib"]},
+          {"modid":2,"modidstrs":["published"]}
+        ]"#,
+        );
+        let mut calls = Vec::new();
+        let plans = plan(
+            &[dev, published, unpublished_zip],
+            &catalog,
+            "1.22.8",
+            &["devlib".into()],
+            false,
+            Policy::Strict,
+            |id| {
+                calls.push(id);
+                Ok(detail(
+                    r#"{"releases":[{"modversion":"2.0","tags":["1.22.8"]}]}"#,
+                ))
+            },
+        );
+        assert_eq!(calls, vec![2]);
+        assert_eq!(plans[0].status, Status::LocalSkipped);
+        assert_eq!(plans[0].status.label(), "Local mod (skipped)");
+        assert_eq!(plans[1].status, Status::UpdateAvailable);
+        assert!(
+            !plans[1]
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("dependency devlib"))
+        );
+        assert_eq!(plans[2].status, Status::NotFound);
+    }
+
+    #[test]
+    fn unpacked_mod_still_participates_in_duplicate_detection() {
+        let mut dev = local("same", "1.0");
+        dev.source = Source::Directory;
+        let archive = local("same", "2.0");
+        let plans = plan(
+            &[dev, archive],
+            &[],
+            "1.22.8",
+            &[],
+            false,
+            Policy::Strict,
+            |_| panic!("no remote lookup expected"),
+        );
+        assert_eq!(plans[0].status, Status::LocalSkipped);
+        assert!(
+            plans[0]
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("multiple installed"))
+        );
+        assert_eq!(plans[1].status, Status::Ambiguous);
     }
 }

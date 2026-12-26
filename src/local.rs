@@ -25,6 +25,13 @@ pub struct Metadata {
 pub struct LocalMod {
     pub metadata: Metadata,
     pub path: PathBuf,
+    pub source: Source,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Archive,
+    Directory,
 }
 
 pub struct Scan {
@@ -44,11 +51,11 @@ pub fn parse_metadata(mut input: impl Read) -> Result<Metadata> {
     serde_json::from_slice(&bytes).context("invalid modinfo.json")
 }
 
-fn read_mod(path: &Path) -> Result<Option<Metadata>> {
+fn read_mod(path: &Path) -> Result<Option<(Metadata, Source)>> {
     if path.is_dir() {
         let file = path.join("modinfo.json");
         return match File::open(&file) {
-            Ok(f) => parse_metadata(f).map(Some),
+            Ok(f) => parse_metadata(f).map(|m| Some((m, Source::Directory))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         };
@@ -65,7 +72,7 @@ fn read_mod(path: &Path) -> Result<Option<Metadata>> {
         Err(zip::result::ZipError::FileNotFound) => bail!("ZIP has no root modinfo.json"),
         Err(e) => return Err(e.into()),
     };
-    parse_metadata(file).map(Some)
+    parse_metadata(file).map(|m| Some((m, Source::Archive)))
 }
 
 pub fn discover(dir: &Path) -> Result<Scan> {
@@ -86,7 +93,11 @@ pub fn discover(dir: &Path) -> Result<Scan> {
         };
         let path = entry.path();
         match read_mod(&path) {
-            Ok(Some(metadata)) => scan.mods.push(LocalMod { metadata, path }),
+            Ok(Some((metadata, source))) => scan.mods.push(LocalMod {
+                metadata,
+                path,
+                source,
+            }),
             Ok(None) => {}
             Err(e) => scan.warnings.push(format!("{}: {e:#}", path.display())),
         }
@@ -131,6 +142,8 @@ mod tests {
             scan.mods[0].metadata.dependencies.as_ref().unwrap()["game"],
             "1.22.8"
         );
+        assert_eq!(scan.mods[0].source, Source::Directory);
+        assert_eq!(scan.mods[1].source, Source::Archive);
         assert_eq!(scan.mods[1].metadata.modid.as_deref(), Some("zipped"));
     }
 }

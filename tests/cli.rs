@@ -82,6 +82,62 @@ fn init_remains_unavailable_without_interactive_terminal() {
 }
 
 #[test]
+fn unpacked_only_check_and_targeted_update_work_without_network() {
+    let temp = tempfile::tempdir().unwrap();
+    let mods = temp.path().join("Mods");
+    let dev = mods.join("local dev");
+    fs::create_dir_all(&dev).unwrap();
+    let metadata = dev.join("modinfo.json");
+    let original = r#"{"modid":"devlib","name":"Local Dev","version":"1.2"}"#;
+    fs::write(&metadata, original).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_vsmod"))
+            .env("XDG_CONFIG_HOME", temp.path().join("config"))
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("ALL_PROXY", "http://127.0.0.1:1")
+            .env("NO_PROXY", "")
+            .arg("--mods-dir")
+            .arg(&mods)
+            .args(["--game-version", "1.22.8"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let check = run(&["check"]);
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert!(String::from_utf8_lossy(&check.stdout).contains("Local mod (skipped)"));
+    let update_all = run(&["update", "--dry-run"]);
+    assert!(
+        update_all.status.success(),
+        "{}",
+        String::from_utf8_lossy(&update_all.stderr)
+    );
+    assert!(String::from_utf8_lossy(&update_all.stdout).contains("Local mod (skipped)"));
+    let zip_path = mods.join("other.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&zip_path).unwrap());
+    zip.start_file("modinfo.json", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(br#"{"modid":"other","version":"1.0"}"#)
+        .unwrap();
+    zip.finish().unwrap();
+    let update = run(&["update", "devlib", "--dry-run"]);
+    assert!(
+        update.status.success(),
+        "{}",
+        String::from_utf8_lossy(&update.stderr)
+    );
+    assert!(String::from_utf8_lossy(&update.stdout).contains("Local mod (skipped)"));
+    let list = run(&["list"]);
+    assert!(String::from_utf8_lossy(&list.stdout).contains("Local Dev"));
+    assert_eq!(fs::read_to_string(metadata).unwrap(), original);
+}
+
+#[test]
 fn auto_target_show_override_and_optional_commands() {
     let temp = tempfile::tempdir().unwrap();
     let config = temp.path().join("config/vsmod");

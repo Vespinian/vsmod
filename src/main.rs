@@ -297,10 +297,17 @@ fn main() -> Result<()> {
             for warning in &scan.warnings {
                 eprintln!("warning: {warning}");
             }
-            let client = api::Client::new()?;
-            let catalog = client
-                .catalog()
-                .context("cannot check mods without the ModDB catalog")?;
+            let client = if scan.mods.iter().any(|m| m.source == local::Source::Archive) {
+                Some(api::Client::new()?)
+            } else {
+                None
+            };
+            let catalog = match &client {
+                Some(client) => client
+                    .catalog()
+                    .context("cannot check mods without the ModDB catalog")?,
+                None => Vec::new(),
+            };
             let plans = planner::plan(
                 &scan.mods,
                 &catalog,
@@ -308,7 +315,13 @@ fn main() -> Result<()> {
                 &config.pinned_mods,
                 allow_pre,
                 config.compatibility,
-                |id| client.detail(id).map_err(|e| format!("{e:#}")),
+                |id| {
+                    client
+                        .as_ref()
+                        .ok_or_else(|| "ModDB client unavailable".to_owned())?
+                        .detail(id)
+                        .map_err(|e| format!("{e:#}"))
+                },
             );
             let name_width = plans
                 .iter()
@@ -475,15 +488,41 @@ fn main() -> Result<()> {
             show_policy(target, config.compatibility);
             println!("Target source: {}", resolved.source);
             let scan = safe_scan(dir)?;
-            let client = api::Client::new()?;
-            let catalog = client.catalog()?;
+            if let Some(reference) = mod_ref.as_deref()
+                && let Some(local) = find_local_update_target(&scan.mods, reference)?
+            {
+                println!(
+                    "{}: {}",
+                    local
+                        .metadata
+                        .name
+                        .as_deref()
+                        .or(local.metadata.modid.as_deref())
+                        .unwrap_or("unnamed"),
+                    planner::Status::LocalSkipped.label()
+                );
+                println!("No updates to apply. No files modified.");
+                return Ok(());
+            }
+            let client = if scan.mods.iter().any(|m| m.source == local::Source::Archive) {
+                Some(api::Client::new()?)
+            } else {
+                None
+            };
+            let catalog = match &client {
+                Some(client) => client.catalog()?,
+                None => Vec::new(),
+            };
             let mut cached_detail = None;
             let selected_id = if let Some(reference) = mod_ref {
+                let client = client
+                    .as_ref()
+                    .context("no installed ZIP mods to update; unpacked local mods are skipped")?;
                 let parsed = api::ModRef::parse(&reference)?;
                 let (entry, cached) = resolve_interactive(
                     &catalog,
                     &parsed,
-                    &client,
+                    client,
                     &config,
                     Some(target),
                     allow_pre,
@@ -507,7 +546,11 @@ fn main() -> Result<()> {
                     {
                         Ok(cached_detail.take().unwrap().1)
                     } else {
-                        client.detail(id).map_err(|e| format!("{e:#}"))
+                        client
+                            .as_ref()
+                            .ok_or_else(|| "ModDB client unavailable".to_owned())?
+                            .detail(id)
+                            .map_err(|e| format!("{e:#}"))
                     }
                 },
             );
@@ -538,7 +581,12 @@ fn main() -> Result<()> {
                             println!("  ! {diagnostic}");
                         }
                     }
-                    if selected_id.is_some() && !matches!(p.status, planner::Status::UpToDate) {
+                    if selected_id.is_some()
+                        && !matches!(
+                            p.status,
+                            planner::Status::UpToDate | planner::Status::LocalSkipped
+                        )
+                    {
                         bail!(
                             "cannot update {id}: {}",
                             p.status.label_for(config.compatibility)
@@ -1052,6 +1100,47 @@ fn resolve_prompt<'a, R: BufRead, W: Write, F: FnMut(u64) -> Result<api::Detail>
         }
         writeln!(output, "Invalid selection; enter a listed number or q.")?;
     }
+}
+
+fn find_local_update_target<'a>(
+    mods: &'a [local::LocalMod],
+    reference: &str,
+) -> Result<Option<&'a local::LocalMod>> {
+    let matches: Vec<_> = mods
+        .iter()
+        .filter(|m| {
+            m.metadata
+                .modid
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(reference))
+                || m.metadata
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(reference))
+        })
+        .collect();
+    if matches.iter().any(|m| m.source == local::Source::Directory) {
+        let local = match matches.as_slice() {
+            [m] => *m,
+            _ => bail!("ambiguous installed mod reference: {reference}"),
+        };
+        if let Some(id) = local.metadata.modid.as_deref()
+            && mods
+                .iter()
+                .filter(|m| {
+                    m.metadata
+                        .modid
+                        .as_deref()
+                        .is_some_and(|other| other.eq_ignore_ascii_case(id))
+                })
+                .count()
+                > 1
+        {
+            bail!("multiple installed mods have ID {id}; resolve manually");
+        }
+        return Ok(Some(local));
+    }
+    Ok(None)
 }
 
 fn safe_scan(dir: &Path) -> Result<local::Scan> {

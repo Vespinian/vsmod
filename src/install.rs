@@ -414,7 +414,9 @@ where
                     .mods
                     .iter()
                     .zip(installed)
-                    .all(|(a, b)| a.path == b.path && a.metadata == b.metadata),
+                    .all(|(a, b)| a.path == b.path
+                        && a.metadata == b.metadata
+                        && a.source == b.source),
             "installed mod set changed during staging; retry the operation"
         );
         validate_plan(dir, changes)?;
@@ -752,7 +754,7 @@ fn remove_with_hook<H: FnOnce() -> Result<()>>(
                 .mods
                 .iter()
                 .zip(mods)
-                .all(|(a, b)| a.path == b.path && a.metadata == b.metadata),
+                .all(|(a, b)| a.path == b.path && a.metadata == b.metadata && a.source == b.source),
         "installed mods changed; backup: {}",
         backup.display()
     );
@@ -974,6 +976,28 @@ mod tests {
             .is_ok()
         );
         assert!(mods.join("a.zip").exists() && mods.join("b.zip").exists());
+    }
+
+    #[test]
+    fn unpacked_mod_satisfies_candidate_dependency() {
+        let t = tempfile::tempdir().unwrap();
+        let mods = t.path().join("Mods");
+        fs::create_dir(&mods).unwrap();
+        let dev = mods.join("dev");
+        fs::create_dir(&dev).unwrap();
+        let info = dev.join("modinfo.json");
+        fs::write(&info, r#"{"modid":"devlib","version":"1.2"}"#).unwrap();
+        let before = fs::read(&info).unwrap();
+        let fixture = t.path().join("candidate.zip");
+        archive(&fixture, "a", "1.0", serde_json::json!({"devlib":"1.0"}));
+        let changes = [change("a", "1.0", "a.zip", None)];
+        execute(&mods, &changes, &scan(&mods), "1.22.8", t.path(), |_, p| {
+            copy_fixture(&fixture, p)
+        })
+        .unwrap();
+        assert_eq!(fs::read(info).unwrap(), before);
+        assert!(dev.is_dir());
+        assert!(mods.join("a.zip").exists());
     }
 
     #[test]
