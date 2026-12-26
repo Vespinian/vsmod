@@ -2,6 +2,9 @@
 name = "vsmod"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+description = "A native command-line mod manager for Vintage Story"
+repository = "https://github.com/Vespinian/vsmod"
 
 [dependencies]
 anyhow = "1"
